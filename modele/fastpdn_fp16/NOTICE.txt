@@ -1,0 +1,9 @@
+FastPDN, exported for polanon's arbiter.
+
+Source: https://huggingface.co/clarin-pl/FastPDN (revision 0fcce46a197decff51f11a327a6509b9a5e4c95f)
+Authors: CLARIN-PL (Grupa Wieszcze CLARIN-PL)
+Licence: Creative Commons Attribution 4.0 International (CC-BY-4.0),
+https://creativecommons.org/licenses/by/4.0/
+
+Changes: the network was converted from PyTorch to ONNX by `python -m polanon.fastpdn`, then its
+weights were converted to float16 (onnxruntime convert_float_to_float16). The tokenizer is unchanged.

@@ -1,0 +1,75 @@
+# Anonimizator dokumentacji medycznej
+
+Program dla Windows, który ukrywa dane osobowe w dokumentach (np. opiniach psychologicznych i kartach leczenia), zanim
+trafią do modelu językowego (AI). Działa w całości na komputerze użytkownika: podczas pracy nie łączy się z siecią.
+
+> **Program nie wykrywa wszystkiego.** Na trzech małych, fikcyjnych zbiorach ukrywa 71 z 85, 47 z 48 i 30 z 35 oznaczonych
+> danych. Przepuszcza głównie opisy, po których można kogoś rozpoznać (zawód, wyjątkowe zdarzenie, klasa szkolna).
+> Na prawdziwej dokumentacji skuteczności nie zmierzono. Przed wysłaniem zawsze przeczytaj wynik.
+
+## Co robi
+Na starcie wybiera się metodę:
+- **Anonimizacja** – nieodwracalna, bez hasła; wyniki w `2_Dla_AI\ANONIMOWE`.
+- **Pseudonimizacja** – odwracalna: dane zastępują znaczniki (`[PACJENT_4821]`), a program przywraca je w odpowiedzi AI.
+  - *z sejfem* – stały rejestr osób i oryginały zaszyfrowane AES-256-GCM, klucz z hasła (Argon2id), pendrive'a lub kodu na papierze,
+  - *bez sejfu* – powiązania tylko w pamięci, do zamknięcia programu; gotowe dokumenty w `4_Gotowe`.
+
+Formaty: `.docx`, `.txt`, `.md`, `.ods`, a z zainstalowanym LibreOffice także `.xlsx` i `.doc`. Formatowanie zostaje, metadane
+i komentarze są usuwane. Zapomniane hasło: ekran blokady → „Zresetuj hasło” (po 24 h pracy komputera nowy, pusty sejf).
+
+## Wymagania
+- Windows 10/11 x64, ok. 2 GB na dysku i ok. 2,3 GB wolnej pamięci RAM.
+- Karta NVIDIA od GTX 16 / RTX 20 ze sterownikiem 580 lub nowszym przyspiesza wykrywanie. Bez niej program sam liczy na procesorze.
+  Model ładuje się na kartę w tle od razu po otwarciu programu (ok. 0,7 GB pamięci karty).
+
+| 10 stron tekstu (Ryzen 5 220, RTX 5050 Laptop) | czas |
+|---|---|
+| z kartą | ok. 2 s |
+| sam procesor | ok. 7 s |
+
+## Jak wykrywa dane
+Trafienia kilku warstw się sumują:
+1. własne reguły (`anonimizator/wykrywanie.py`): PESEL, NIP, dowód z sumami kontrolnymi, telefon, adres, daty, numery dokumentów, odmiana nazwisk,
+2. [polanon](https://pypi.org/project/polanon/) z modelem spaCy `pl_core_news_lg`,
+3. [FastPDN](https://huggingface.co/clarin-pl/FastPDN) (CLARIN-PL) w ONNX: float16 na karcie albo int8 na procesorze.
+
+Gdy modele się nie wczytają, program przerywa analizę, zamiast po cichu zejść do samych reguł.
+
+## Kod
+| miejsce | rola |
+|---|---|
+| `start.pyw` | start programu i samokontrola `--sprawdz-modele` |
+| `anonimizator/warstwy.py` | modele, wybór karty lub procesora |
+| `anonimizator/silnik.py`, `krypto.py` | rejestr osób, zamiana i przywracanie, kontrola szczelności, szyfrowanie |
+| `anonimizator/dokumenty.py`, `ods.py`, `konwersja.py` | formaty plików |
+| `anonimizator/gui.py`, `tryby.py`, `reset.py` | okna, tryby pracy, reset hasła |
+| `testy/` | testy na fikcyjnych danych; pełna seria: `py -3.12 testy\wszystkie.py` |
+| `porownanie/` | środowisko, fikcyjne korpusy i pomiary skuteczności |
+
+## Uruchomienie ze źródeł
+Potrzebny Python 3.12 (x64). Modeli nie ma w repozytorium (są za duże), tworzy je poniższa procedura. Pobiera ona kilka GB.
+Polecenia w `cmd`, w folderze projektu:
+
+```bat
+py -3.12 -m venv porownanie\venv
+porownanie\venv\Scripts\pip install -r porownanie\requirements.txt
+
+rem środowisko z CUDA, które korzysta też z pakietów z venv
+py -3.12 -m venv porownanie\venv_gpu
+echo %CD%\porownanie\venv\Lib\site-packages> porownanie\venv_gpu\Lib\site-packages\baza.pth
+porownanie\venv_gpu\Scripts\pip install -r porownanie\requirements_gpu.txt
+
+rem model FastPDN i jego dwie lżejsze wersje
+porownanie\venv\Scripts\python -m polanon.fastpdn --dir modele\fastpdn --revision 0fcce46a197decff51f11a327a6509b9a5e4c95f
+porownanie\uruchom.cmd porownanie\odchudzanie.py --int8
+porownanie\uruchom_gpu.cmd porownanie\karta.py --fp16
+
+porownanie\uruchom_gpu.cmd start.pyw
+```
+
+Build: `py -3.12 zloz_wydanie.py` → `dist\Anonimizator\Anonimizator.exe` i `wydanie\Anonimizator_<wersja>.zip`.
+Pomiar skuteczności i czasu: `porownanie\uruchom_gpu.cmd porownanie\odchudzanie.py program -v`.
+
+## Składniki innych autorów
+Gotowy program zawiera m.in.: FastPDN (CLARIN-PL, CC BY 4.0; zmiany opisują pliki `modele/*/NOTICE.txt`), spaCy, polanon
+i ONNX Runtime (MIT), model `pl_core_news_lg` (GNU GPL 3.0) oraz biblioteki NVIDIA CUDA (licencja NVIDIA). Każdy składnik zachowuje własną licencję.
