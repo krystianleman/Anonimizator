@@ -73,3 +73,6 @@ Pomiar skuteczności i czasu: `porownanie\uruchom_gpu.cmd porownanie\odchudzanie
 ## Składniki innych autorów
 Gotowy program zawiera m.in.: FastPDN (CLARIN-PL, CC BY 4.0; zmiany opisują pliki `modele/*/NOTICE.txt`), spaCy, polanon
 i ONNX Runtime (MIT), model `pl_core_news_lg` (GNU GPL 3.0) oraz biblioteki NVIDIA CUDA (licencja NVIDIA). Każdy składnik zachowuje własną licencję.
+
+## Licencja
+Kod Anonimizatora: [GNU GPL 3.0](LICENSE). Składniki innych autorów zachowują własne licencje.
