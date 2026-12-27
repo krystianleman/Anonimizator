@@ -11,9 +11,10 @@ from . import tymczasowe, warstwy
 from . import WERSJA
 from .reset import Reset, odloz_sejf, opis_czasu
 from .tryby import SilnikBezSejfu, SilnikAnonimowy, FOLDER_ANON
+from .przeglad import OknoPrzegladu, dopisz_do_listy, wiersze
 from .krypto import (BledneHaslo, dyski_wymienne, klucz_na_kod, kod_na_klucz, wczytaj_klucz,
                      zapisz_klucz_na_pendrive, znajdz_pendrive_z_kluczem, PLIK_KLUCZA)
-from .silnik import Silnik, ZDANIE_DLA_AI, BEZ_PACJENTA, PRZETWORZONE
+from .silnik import Silnik, ZDANIE_DLA_AI, BEZ_PACJENTA, PRZETWORZONE, FOLDER_PRZEGLAD
 
 USTAWIENIA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Anonimizator", "ustawienia.json")
 BLOKADA_MIN = 10
@@ -47,6 +48,11 @@ w cieple krócej. Dlatego:
 
 UWAGA: kto ma pendrive z kluczem i pliki sejfu, może otworzyć sejf bez hasła.
 Dlatego pendrive'y trzymaj tak jak oryginały dokumentacji – pod kluczem."""
+
+POMOC_HURTEM = f"""
+BEZ OKIEN: przycisk „⚡ … wszystko jednym kliknięciem” robi całą partię bez podglądu każdego pliku. Wyniki trafiają
+do folderu „{FOLDER_PRZEGLAD}” (nie do folderu dla AI). Po partii program pokazuje listę:
+co gotowe, co ma uwagi i czego nie zapisał. Przeczytane pliki przenosisz przyciskiem „Przejrzane” do folderu dla AI."""
 
 POMOC_OBIEG = f"""JAK TO DZIAŁA
 
@@ -85,7 +91,8 @@ POMOC_BEZ_SEJFU = """PSEUDONIMIZACJA BEZ SEJFU (odwracalna tylko do zamknięcia 
 
 POMOC_ANON = f"""ANONIMIZACJA (nieodwracalna)
 
-1. „Wybierz foldery i anonimizuj" – każdy dokument dostaje podgląd do zatwierdzenia.
+1. „Wybierz foldery i anonimizuj" – każdy dokument dostaje podgląd do zatwierdzenia
+   (bez podglądów: przycisk ⚡, opis niżej).
 2. Wyniki są w „2_Dla_AI\\{FOLDER_ANON}" pod neutralnymi nazwami (dokument_001…).
 3. Numeracja osób ([OSOBA_1]…) zaczyna się od nowa w każdym dokumencie. Żadna mapa nie jest
    zapisywana – danych nie da się przywrócić.
@@ -327,6 +334,9 @@ class Aplikacja(tk.Tk):
             self.bind_all(zd, self._aktywnosc, add="+")
         self.after(30000, self._pilnuj_blokady)
         self.ust_otwarte = False
+        self.partia_trwa = self.stop_partii = False
+        self.nieodczytane = []           # [(ścieżka, błąd)] plików, których nie dało się otworzyć
+        self.przeglad = None             # okno „Do przejrzenia”
         self.after(10000, self._pilnuj_ustawien)
         self.protocol("WM_DELETE_WINDOW", self.wyjscie)
         self.start()
@@ -368,6 +378,7 @@ class Aplikacja(tk.Tk):
 
     def wybrano(self, tryb):
         self.tryb = tryb
+        self.nieodczytane = []
         folder = self.ust.get("folder") if tryb == "sejf" else \
             self.ust.get("folder_jawny") or self.ust.get("folder")
         if not folder or not os.path.isdir(folder):
@@ -594,6 +605,7 @@ class Aplikacja(tk.Tk):
                          ("📋 Kopiuj zdanie dla AI", self.kopiuj_zdanie),
                          ("➌ Przywróć dane z odpowiedzi AI", self.przywroc)):
             tk.Button(pasek, text=txt, font=FONT_B, command=cmd, padx=8, pady=4).pack(side="left", padx=4)
+        self._pasek_hurtem(praca, "⚡ Pseudonimizuj wszystko jednym kliknięciem (bez okien)")
         if not sejf:                # z sejfem przełącznik jest w „Ustawieniach”, za hasłem
             self._pole_grafik(praca).pack(anchor="w", padx=12)
 
@@ -639,6 +651,7 @@ class Aplikacja(tk.Tk):
         for txt, cmd in (("➊ Wybierz foldery i anonimizuj", self.importuj),
                          ("➋ Otwórz folder wyników", lambda: os.startfile(os.path.join(self.s.kat_ai, FOLDER_ANON)))):
             tk.Button(pasek, text=txt, font=FONT_B, command=cmd, padx=8, pady=4).pack(side="left", padx=4)
+        self._pasek_hurtem(self, "⚡ Anonimizuj wszystko jednym kliknięciem (bez okien)")
         self._pole_grafik(self).pack(anchor="w", padx=12)
         prawa = tk.LabelFrame(self, text=" ✅ Zanonimizowane dokumenty ", font=FONT_B, fg=ZIELONY, bg=ZIELONY_TLO)
         prawa.pack(fill="both", expand=True, padx=10)
@@ -648,7 +661,16 @@ class Aplikacja(tk.Tk):
         self.drz_p.bind("<Double-1>", self.otworz_prawy)
         self._panel_logu(self)
         self.odswiez()
-        self.log("Anonimizacja: każdy dokument pokażę do sprawdzenia; danych nie da się potem przywrócić.")
+        self.log("Anonimizacja: ➊ pokazuje każdy dokument do sprawdzenia, ⚡ robi całość bez okien "
+                 "(przeczytasz później). Danych nie da się potem przywrócić.")
+
+    def _pasek_hurtem(self, rodzic, napis):
+        pasek = tk.Frame(rodzic)
+        pasek.pack(fill="x", padx=10, pady=(0, 8))
+        tk.Button(pasek, text=napis, font=FONT_B, bg="#fff3e0", padx=8, pady=4,
+                  command=lambda: self.importuj(hurtem=True)).pack(side="left", padx=4)
+        self.btn_przeglad = tk.Button(pasek, font=FONT_B, padx=8, pady=4, command=self.otworz_przeglad)
+        self.btn_przeglad.pack(side="left", padx=4)
 
     def _pole_grafik(self, rodzic):
         return tk.Checkbutton(rodzic, text="Usuwaj grafiki (logo, zdjęcia, pieczątki) z wersji dla AI",
@@ -680,7 +702,8 @@ class Aplikacja(tk.Tk):
         m.add_command(label="Wyjście", command=self.wyjscie)
         menu.add_cascade(label="Sejf" if self.tryb == "sejf" else "Program", menu=m)
         p = tk.Menu(menu, tearoff=0)
-        pomoc = {"sejf": POMOC_OBIEG, "bez_sejfu": POMOC_BEZ_SEJFU, "anon": POMOC_ANON}[self.tryb]
+        pomoc = {"sejf": POMOC_OBIEG, "bez_sejfu": POMOC_BEZ_SEJFU, "anon": POMOC_ANON}[self.tryb] \
+            + "\n" + POMOC_HURTEM
         p.add_command(label="Jak to działa", command=lambda: self.pokaz_tekst("Jak to działa", pomoc))
         if self.tryb == "sejf":
             p.add_command(label="Jak przechowywać pendrive'y",
@@ -803,6 +826,15 @@ class Aplikacja(tk.Tk):
             self._odswiez_lewy()
         self.drz_p.delete(*self.drz_p.get_children())
         anon = self.tryb == "anon"
+        czekaja = self.s.nieprzejrzane()
+        lista = wiersze(self.s, self.nieodczytane)
+        zle = sum(not w["wzgl"] for w in lista)
+        self.btn_przeglad.config(text=f"📋 Do przejrzenia ({len(lista) - zle})" + (f" · niezapisane: {zle}" if zle else ""))
+        if czekaja:
+            w = self.drz_p.insert("", "end", iid="d|" + self.s.kat_przegladu,
+                                  text=f"⚠ Do przejrzenia – jeszcze NIE dla AI (plików: {len(czekaja)})")
+            for f in czekaja:
+                self.drz_p.insert(w, "end", iid="f|" + os.path.join(self.s.kat_przegladu, f), text="📄 " + f)
         if os.path.isdir(self.s.kat_ai):
             for pod in sorted(os.listdir(self.s.kat_ai)):
                 sc = os.path.join(self.s.kat_ai, pod)
@@ -839,6 +871,8 @@ class Aplikacja(tk.Tk):
             ikona = "📄 oryginał: " if p["rodzaj"] == "oryginal" else "📝 GOTOWY: "
             info = stan.get(p["status"], p["status"]) if p["rodzaj"] == "oryginal" else \
                 ("⚠ nieznane znaczniki" if p.get("nieznane") else "do dokumentacji")
+            if p.get("do_przejrzenia"):
+                info = "⚠ NIEPRZEJRZANE"
             opis = p["nazwa"]
             if p["rodzaj"] == "oryginal" and p.get("dla_ai"):
                 opis += f"  → {os.path.splitext(os.path.basename(p['dla_ai']))[0]}"
@@ -852,10 +886,11 @@ class Aplikacja(tk.Tk):
             os.startfile(iid.split("|", 1)[1])
 
     # ---------------- import ----------------
-    def _zatwierdz(self, a, pomin):
-        """Zapis wersji dla AI; obrazy i osadzone pliki przechodzą tylko po świadomej zgodzie."""
+    def _zatwierdz(self, a, pomin, hurtem=False):
+        """Zapis wersji dla AI; obrazy i osadzone pliki przechodzą tylko po świadomej zgodzie.
+        hurtem: bez pytań – plik z obrazami nie powstaje, wynik trafia do nieprzejrzanych."""
         self.s.usun_grafiki = self.usun_grafiki.get()
-        lista = [] if pomin else self.s.obiekty(a.fid)
+        lista = [] if pomin or hurtem else self.s.obiekty(a.fid)
         zgoda = bool(lista) and messagebox.askyesno(
             "Obrazy i osadzone pliki",
             f"{a.nazwa}\n\nTego program NIE sprawdza ani nie ukrywa:\n• " + "\n• ".join(lista[:12])
@@ -864,7 +899,7 @@ class Aplikacja(tk.Tk):
               "Tak – sprawdziłem, nie ma na nich danych: zapisz wersję dla AI razem z nimi.\n"
               "Nie – nie zapisuj (usuń je w Wordzie lub Calcu i zaimportuj plik ponownie).",
             icon="warning", default="no", parent=self)
-        wynik = self.s.zatwierdz(a, pomin=pomin, zgoda_obiekty=zgoda)
+        wynik = self.s.zatwierdz(a, pomin=pomin, zgoda_obiekty=zgoda, do_przejrzenia=hurtem)
         p = self.s.dane["pliki"][a.fid]
         if p.get("usuniete_grafiki"):
             zrodlo = os.path.basename(p.get("zrodlo") or p["nazwa"])
@@ -882,16 +917,20 @@ class Aplikacja(tk.Tk):
                     "Tak – to ten sam pacjent.\nNie – to ktoś inny: dostanie własny znacznik.", parent=self):
                 self.s.rozdziel(a, k)
 
-    def importuj(self, zapamietane=False):
+    def importuj(self, zapamietane=False, hurtem=False):
+        """hurtem: jeden wybór folderu i cała partia bez okien; na końcu lista „Do przejrzenia”."""
+        if self.partia_trwa:
+            return
         zrodla = list(self.s.dane.get("zrodla", []))
         if not zapamietane:
             nowe = []
             while True:
-                k = filedialog.askdirectory(title="Wskaż folder źródłowy z dokumentami pacjentów")
+                k = filedialog.askdirectory(title="Wskaż folder – zrobię wszystkie pliki bez pytań" if hurtem
+                                            else "Wskaż folder źródłowy z dokumentami pacjentów")
                 if not k:
                     break
                 nowe.append(os.path.normpath(k))
-                if not messagebox.askyesno("Foldery źródłowe", f"Dodano: {k}\n\nDodać kolejny folder?"):
+                if hurtem or not messagebox.askyesno("Foldery źródłowe", f"Dodano: {k}\n\nDodać kolejny folder?"):
                     break
             if not nowe:
                 return
@@ -911,18 +950,31 @@ class Aplikacja(tk.Tk):
         self.log(f"Znaleziono dokumentów do przetworzenia: {len(pliki)}"
                  + (f". Pominięte (nieobsługiwany format): " + ", ".join(f"{k} ×{v}" for k, v in inne.items())
                     if inne else ""))
-        gotowe = pominiete = problemy = juz = 0
-        for nr, sc in enumerate(pliki, 1):
+        gotowe = pominiete = problemy = juz = z_uwagami = 0
+        partia, zostalo = set(), 0      # fid i ścieżki plików tej partii
+        if hurtem:
+            self._start_partii(len(pliki))
+        try:
+          for nr, sc in enumerate(pliki, 1):
+            if hurtem:
+                if self.stop_partii:
+                    zostalo = len(pliki) - nr + 1
+                    break
+                self._postep_partii(nr, len(pliki), os.path.basename(sc))
             try:
                 fid, nowy = self.s.importuj_plik(sc, postep)
             except Exception as e:
                 self.log(f"[{nr}/{len(pliki)}] BŁĄD odczytu {os.path.basename(sc)}: {e}", "blad")
                 problemy += 1
+                self.nieodczytane = [x for x in self.nieodczytane if x[0] != sc] + [(sc, str(e))]
+                partia.add(sc)
                 continue
+            self.nieodczytane = [x for x in self.nieodczytane if x[0] != sc]
             p = self.s.dane["pliki"][fid]
             if not nowy and p["status"] in ("gotowy", "pominiety"):
                 juz += 1
                 continue
+            partia.add(fid)
             wczytano = "Zaszyfrowano do sejfu" if self.tryb == "sejf" else "Wczytano"
             self.log(f"[{nr}/{len(pliki)}] {wczytano}: {p['nazwa']} – wykrywam dane osobowe…")
             try:
@@ -930,23 +982,37 @@ class Aplikacja(tk.Tk):
             except Exception as e:
                 self.log(f"   BŁĄD analizy: {e}", "blad")
                 problemy += 1
+                if hurtem:
+                    self._uwagi_partii(fid, [f"Nie udało się przetworzyć pliku – może być uszkodzony ({e})."])
                 continue
-            self._zapytaj_o_imiennikow(a)
             decyzja = "zapisz"
-            if self.tryb == "anon" or self.sprawdzaj.get() or a.uwagi or p["status"] == "wyciek":
-                decyzja = OknoSprawdzania(self, self.s, a, nr, len(pliki)).decyzja
+            if hurtem:      # nikt nie odpowiada: decyzje zostają na listę
+                for k in a.pytania:
+                    a.uwagi.append(f"{a.osoby[k].nazwa}: przyjęto, że to ta sama osoba co w rejestrze "
+                                   "(nie potwierdza tego PESEL ani data urodzenia) – sprawdź.")
+            else:
+                self._zapytaj_o_imiennikow(a)
+                if self.tryb == "anon" or self.sprawdzaj.get() or a.uwagi or p["status"] == "wyciek":
+                    decyzja = OknoSprawdzania(self, self.s, a, nr, len(pliki)).decyzja
             if decyzja == "przerwij":
                 self.log("Import przerwany przez użytkownika. Pozostałe pliki – przy następnym imporcie.", "blad")
                 break
             try:
-                st, wzgl, wyc = self._zatwierdz(a, decyzja == "pomin")
+                st, wzgl, wyc = self._zatwierdz(a, decyzja == "pomin", hurtem)
             except Exception as e:
                 self.log(f"   BŁĄD przy zapisie wersji dla AI ({p['nazwa']}): {e}", "blad")
                 problemy += 1
+                if hurtem:
+                    self._uwagi_partii(fid, [f"Błąd przy zapisie: {e}"] + a.uwagi)
                 continue
+            if hurtem:
+                powod = {"wyciek": "Kontrola szczelności: w wyniku zostały dane: ",
+                         "do_decyzji": "Obrazy lub pliki, których program nie sprawdza: "}.get(st)
+                self._uwagi_partii(fid, ([powod + ", ".join(wyc)] if powod else []) + a.uwagi)
+                z_uwagami += st == "gotowy" and bool(a.uwagi)
             if st == "gotowy":
                 gotowe += 1
-                self.log(f"   ✔ wersja dla AI: {wzgl}", "ok")
+                self.log(f"   ✔ {'do przejrzenia' if hurtem else 'wersja dla AI'}: {wzgl}", "ok")
             elif st == "pominiety":
                 pominiete += 1
                 self.log("   pominięto (bez wersji dla AI)")
@@ -957,15 +1023,95 @@ class Aplikacja(tk.Tk):
             else:
                 problemy += 1
                 self.log(f"   ⚠ NIE zapisano wersji dla AI – w wyniku zostały dane: {', '.join(wyc)}. "
-                         + ("Uruchom anonimizację ponownie i dodaj te teksty do ukrycia." if self.tryb == "anon"
+                         + ("Na liście „Do przejrzenia” kliknij „Sprawdź i popraw”." if hurtem
+                            else "Uruchom anonimizację ponownie i dodaj te teksty do ukrycia." if self.tryb == "anon"
                             else "Prawy przycisk na dokumencie → „Sprawdź i popraw ukrycie”."), "blad")
+        finally:
+            if hurtem:
+                self._koniec_partii()
         self.odswiez()
         self.log(f"Koniec importu: gotowe {gotowe}, pominięte {pominiete}, problemy {problemy}, "
                  f"{'już wcześniej w sejfie' if self.tryb == 'sejf' else 'już przetworzone'} {juz}.",
                  "ok" if not problemy else "blad")
+        if hurtem:
+            try:
+                dopisz_do_listy(self.s, [w for w in wiersze(self.s, self.nieodczytane)
+                                         if (w["fid"] or w["zrodlo"]) in partia])
+            except OSError as e:
+                self.log(f"Nie udało się zapisać listy partii: {e}", "blad")
+            naglowek = (f"Partia: gotowe do przejrzenia {gotowe} (z uwagami: {z_uwagami}), "
+                        f"nie zapisane: {problemy}" + (f", przetworzone już wcześniej: {juz}" if juz else "")
+                        + (f". Zatrzymano – pozostało plików: {zostalo}" if zostalo else "") + ".")
+            self.otworz_przeglad(naglowek)
         if gotowe and self.tryb == "sejf":
             self.log("Oryginały zostały w folderach źródłowych (kopie są w sejfie). "
                      "Usunąć je możesz w zakładce „Ustawienia” (wymaga hasła).")
+
+    def _uwagi_partii(self, fid, uwagi):
+        self.s.dane["pliki"][fid]["uwagi_partii"] = uwagi
+        self.s.zapisz()
+
+    def _start_partii(self, ile):
+        """Małe okno postępu; na czas partii reszta programu nie przyjmuje kliknięć."""
+        self.partia_trwa, self.stop_partii = True, False
+        self.config(menu=tk.Menu(self))
+        o = self.okno_partii = tk.Toplevel(self)
+        o.title("Pracuję bez okien…")
+        o.resizable(False, False)
+        self.opis_partii = tk.Label(o, font=FONT_B, width=60, anchor="w")
+        self.opis_partii.pack(padx=16, pady=(14, 6))
+        self.postep = ttk.Progressbar(o, maximum=max(ile, 1), length=460)
+        self.postep.pack(padx=16)
+        tk.Button(o, text="Zatrzymaj po tym pliku", command=self._zatrzymaj_partie).pack(pady=12)
+        o.protocol("WM_DELETE_WINDOW", self._zatrzymaj_partie)
+        o.transient(self)
+        try:
+            o.grab_set()
+        except tk.TclError:
+            pass
+
+    def _postep_partii(self, nr, razem, nazwa):
+        self.opis_partii.config(text=f"Plik {nr} z {razem}: {nazwa[:48]}")
+        self.postep.config(value=nr - 1)
+        self.update()
+
+    def _zatrzymaj_partie(self):
+        self.stop_partii = True
+        self.opis_partii.config(text="Kończę bieżący plik i zatrzymuję…")
+
+    def _koniec_partii(self):
+        self.partia_trwa = False
+        self.okno_partii.destroy()
+        self._menu()
+
+    def otworz_przeglad(self, naglowek=None):
+        if self.partia_trwa:
+            return
+        if not (self.przeglad and self.przeglad.winfo_exists()):
+            self.przeglad = OknoPrzegladu(self)
+        self.przeglad.odswiez(naglowek)
+        self.przeglad.deiconify()
+        self.przeglad.lift()
+
+    def popraw(self, fid):
+        """Okno sprawdzania dla jednego dokumentu; zapis stąd = dokument przejrzany."""
+        p = self.s.dane["pliki"][fid]
+        try:
+            a = self.s.analizuj(fid)
+        except Exception as e:
+            self.log(f"BŁĄD analizy {p['nazwa']}: {e}", "blad")
+            return
+        self._zapytaj_o_imiennikow(a)
+        o = OknoSprawdzania(self, self.s, a, 1, 1)
+        if o.decyzja in ("zapisz", "pomin"):
+            try:
+                st, wzgl, wyc = self._zatwierdz(a, o.decyzja == "pomin")
+            except Exception as e:
+                self.log(f"BŁĄD przy zapisie wersji dla AI ({p['nazwa']}): {e}", "blad")
+                return
+            self.log(f"{p['nazwa']}: {st.replace('_', ' ')} {wzgl or ''} {', '.join(wyc)}",
+                     "ok" if st in ("gotowy", "pominiety") else "blad")
+            self.odswiez()
 
     def usun_oryginaly(self):
         lista = self.s.oryginaly_do_usuniecia()
@@ -1053,24 +1199,9 @@ class Aplikacja(tk.Tk):
                 self.s.eksportuj(fid, cel)
                 self.log(f"Zapisano kopię z prawdziwymi danymi: {cel}")
         elif co == "popraw":
-            try:
-                a = self.s.analizuj(fid)
-            except Exception as e:
-                self.log(f"BŁĄD analizy {p['nazwa']}: {e}", "blad")
-                return
-            self._zapytaj_o_imiennikow(a)
-            o = OknoSprawdzania(self, self.s, a, 1, 1)
-            if o.decyzja in ("zapisz", "pomin"):
-                try:
-                    st, wzgl, wyc = self._zatwierdz(a, o.decyzja == "pomin")
-                except Exception as e:
-                    self.log(f"BŁĄD przy zapisie wersji dla AI ({p['nazwa']}): {e}", "blad")
-                    return
-                self.log(f"{p['nazwa']}: {st.replace('_', ' ')} {wzgl or ''} {', '.join(wyc)}",
-                         "ok" if st in ("gotowy", "pominiety") else "blad")
-                self.odswiez()
+            self.popraw(fid)
         elif co == "ai":
-            os.startfile(os.path.join(self.s.kat_ai, p["dla_ai"]))
+            os.startfile(self.s.sciezka_wyniku(p))
 
     # ---------------- klucze ----------------
     def klucz_pendrive(self):
@@ -1209,6 +1340,8 @@ class Aplikacja(tk.Tk):
         self.ostatnia_aktywnosc = time.time()
 
     def _pilnuj_blokady(self):
+        if self.partia_trwa:            # praca bez klikania to nie bezczynność
+            self._aktywnosc()
         if self.tryb == "sejf" and self.s and self.s.rej.otwarty \
                 and time.time() - self.ostatnia_aktywnosc > BLOKADA_MIN * 60:
             self.zablokuj(cicho=True)
@@ -1225,6 +1358,9 @@ class Aplikacja(tk.Tk):
             self.ekran_odblokowania()
 
     def wyjscie(self):
+        if self.partia_trwa:            # najpierw dokończyć bieżący plik
+            self._zatrzymaj_partie()
+            return
         if self.tryb in ("bez_sejfu", "anon"):
             if self._porzuc_pamiec():
                 self.destroy()

@@ -1,3 +1,3 @@
 # -*- coding: utf-8 -*-
 """Anonimizator dokumentacji medycznej."""
-WERSJA = "0.6"
+WERSJA = "0.7"

@@ -20,6 +20,7 @@ from .wykrywanie import analizuj_tekst, data_klucz, pesel_ok, tytul_przed, Osoba
 
 FOLDER_SEJF = "1_Sejf (zaszyfrowane)"
 FOLDER_AI = "2_Dla_AI (bezpieczne)"
+FOLDER_PRZEGLAD = "2_Do_przejrzenia (nieprzejrzane)"     # wyniki zrobione bez okna sprawdzania
 FOLDER_OD_AI = "3_Od_AI (wrzuc tu odpowiedzi)"
 PRZETWORZONE = "_przetworzone"
 BEZ_PACJENTA = "_BEZ_PACJENTA"
@@ -135,6 +136,7 @@ class Silnik:
         self.kat_pliki = os.path.join(self.kat_sejf, "pliki")
         self.kat_ai = os.path.join(folder, FOLDER_AI)
         self.kat_od_ai = os.path.join(folder, FOLDER_OD_AI)
+        self.kat_przegladu = os.path.join(folder, FOLDER_PRZEGLAD)   # powstaje dopiero, gdy potrzebny
         self.rej = Rejestr(os.path.join(self.kat_sejf, "rejestr.bin"))
         self.kat_tmp = None
 
@@ -271,7 +273,8 @@ class Silnik:
             pid = f"{secrets.randbelow(9000) + 1000}"
             # folder PACJENT_xxxx może zostać po innym sejfie lub pracy bez sejfu
             if pid not in self.dane["osoby"] and pid not in zarezerwowane \
-                    and not os.path.isdir(os.path.join(self.kat_ai, "PACJENT_" + pid)):
+                    and not any(os.path.isdir(os.path.join(k, "PACJENT_" + pid))
+                                for k in (self.kat_ai, self.kat_przegladu)):
                 return pid
 
     def osoba(self, pid, analiza=None):
@@ -615,15 +618,16 @@ class Silnik:
         """Obrazy i osadzone pliki, które weszłyby do wersji dla AI, a których program nie sprawdza."""
         return D.obiekty_w_pliku(self._dane_dla_ai(fid)[0], self.dane["pliki"][fid]["nazwa"])
 
-    def zatwierdz(self, a: Analiza, pomin=False, zgoda_obiekty=False):
+    def zatwierdz(self, a: Analiza, pomin=False, zgoda_obiekty=False, do_przejrzenia=False):
         """Zapisuje osoby/znaczniki w rejestrze i tworzy plik w folderze dla AI.
         Zwraca (status, ścieżka_lub_None, lista_wycieków). Dokument z obrazami lub obiektami bez
-        zgoda_obiekty=True dostaje status „do_decyzji” (lista = obiekty) i nie powstaje."""
+        zgoda_obiekty=True dostaje status „do_decyzji” (lista = obiekty) i nie powstaje.
+        do_przejrzenia=True: plik trafia do folderu nieprzejrzanych zamiast do folderu dla AI."""
         p = self.dane["pliki"][a.fid]
-        stary = p.get("dla_ai")
-        if stary and os.path.exists(os.path.join(self.kat_ai, stary)):
-            os.remove(os.path.join(self.kat_ai, stary))
-        p.pop("usuniete_grafiki", None)
+        if p.get("dla_ai") and os.path.exists(self.sciezka_wyniku(p)):
+            os.remove(self.sciezka_wyniku(p))
+        for klucz in ("usuniete_grafiki", "do_przejrzenia", "uwagi_partii"):
+            p.pop(klucz, None)
         if pomin:
             p.update(status="pominiety", dla_ai=None)
             self.zapisz()
@@ -705,18 +709,54 @@ class Silnik:
             return "wyciek", None, wycieki
         # 4) zapis pliku dla AI: folder na osobę, nazwa pliku neutralna
         pod, rdzen = self._miejsce_wyniku(a)
-        ext = fmt
-        os.makedirs(os.path.join(self.kat_ai, pod), exist_ok=True)
-        wzgl = os.path.join(pod, rdzen + ext)
-        n = 2
-        while os.path.exists(os.path.join(self.kat_ai, wzgl)):
-            wzgl = os.path.join(pod, f"{rdzen} ({n}){ext}")
-            n += 1
-        with open(os.path.join(self.kat_ai, wzgl), "wb") as f:
+        kat = self.kat_przegladu if do_przejrzenia else self.kat_ai
+        wzgl = self._wolna_nazwa(pod, rdzen, fmt, (self.kat_ai, self.kat_przegladu))
+        os.makedirs(os.path.join(kat, pod), exist_ok=True)
+        with open(os.path.join(kat, wzgl), "wb") as f:
             f.write(wyj)
-        p.update(status="gotowy", dla_ai=wzgl, osoba=a.pacjent, usuniete_grafiki=grafik)
+        p.update(status="gotowy", dla_ai=wzgl, osoba=a.pacjent, usuniete_grafiki=grafik,
+                 do_przejrzenia=do_przejrzenia)
         self.zapisz()
         return "gotowy", wzgl, []
+
+    # ================= wyniki przejrzane i nieprzejrzane =================
+    def sciezka_wyniku(self, p):
+        """Pełna ścieżka pliku dla AI z wpisu p (w folderze dla AI albo wśród nieprzejrzanych)."""
+        return os.path.join(self.kat_przegladu if p.get("do_przejrzenia") else self.kat_ai, p["dla_ai"])
+
+    @staticmethod
+    def _wolna_nazwa(pod, rdzen, ext, katalogi):
+        """Ścieżka względna niezajęta w żadnym z katalogów (plik może potem przejść do drugiego)."""
+        wzgl, n = os.path.join(pod, rdzen + ext), 2
+        while any(os.path.exists(os.path.join(k, wzgl)) for k in katalogi):
+            wzgl = os.path.join(pod, f"{rdzen} ({n}){ext}")
+            n += 1
+        return wzgl
+
+    def nieprzejrzane(self):
+        """Ścieżki względne plików czekających na przejrzenie (także z wcześniejszych uruchomień)."""
+        return sorted(os.path.relpath(os.path.join(kat, n), self.kat_przegladu)
+                      for kat, _podk, pliki in os.walk(self.kat_przegladu) for n in pliki
+                      if n.lower().endswith(D.OBSLUGIWANE) and not n.startswith("~$"))
+
+    def oznacz_przejrzany(self, wzgl):
+        """Przenosi plik z nieprzejrzanych do folderu dla AI. Zwraca nową ścieżkę względną."""
+        skad = os.path.join(self.kat_przegladu, wzgl)
+        pod, nazwa = os.path.split(wzgl)
+        rdzen, ext = os.path.splitext(nazwa)
+        nowa = self._wolna_nazwa(pod, rdzen, ext, (self.kat_ai,))
+        os.makedirs(os.path.join(self.kat_ai, pod), exist_ok=True)
+        os.rename(skad, os.path.join(self.kat_ai, nowa))     # plik otwarty w Wordzie: OSError
+        for p in self.dane["pliki"].values():
+            if p.get("do_przejrzenia") and p.get("dla_ai") == wzgl:
+                p.update(dla_ai=nowa, do_przejrzenia=False, uwagi_partii=[])
+        self.zapisz()
+        for kat in (os.path.dirname(skad), self.kat_przegladu):
+            try:
+                os.rmdir(kat)       # tylko pusty
+            except OSError:
+                pass
+        return nowa
 
     def _miejsce_wyniku(self, a):
         """(podfolder w 2_Dla_AI, nazwa pliku bez rozszerzenia). Oryginalna nazwa może zawierać dane,
@@ -726,7 +766,7 @@ class Silnik:
         p = self.dane["pliki"][a.fid]
         if not p.get("nr_ai"):
             numery = [x.get("nr_ai") or 0 for x in self.dane["pliki"].values()]
-            for kat0 in (self.kat_ai, self.kat_od_ai):
+            for kat0 in (self.kat_ai, self.kat_od_ai, self.kat_przegladu):
                 for _kat, _podk, pliki in os.walk(kat0):
                     numery += [int(m.group(1)) for m in (re.match(r"dokument_(\d{3,9})\b", n) for n in pliki) if m]
             p["nr_ai"] = max(numery, default=0) + 1

@@ -12,7 +12,7 @@ W_TLE = os.path.abspath(os.path.join(BAZA, "..", "..", "Zaplecze", "narzedzia", 
 ukryty = [sys.executable, "-X", "utf8", W_TLE, "--"] if os.path.exists(W_TLE) else []
 
 ZADANIA = [(n, [VENV, os.path.join(TU, f"test_{n}.py")]) for n in
-           ("wykrywanie", "obieg", "formaty", "anonimizacja", "bez_sejfu", "reset", "bezpieczenstwo", "relacje", "grafiki", "pdf")]
+           ("wykrywanie", "obieg", "formaty", "anonimizacja", "bez_sejfu", "reset", "bezpieczenstwo", "relacje", "grafiki", "pdf", "hurtem")]
 ZADANIA += [("okna", ukryty + [VENV, os.path.join(TU, "test_okna.py")]),
             ("exe", ukryty + [sys.executable, "-X", "utf8", os.path.join(TU, "test_exe.py")])]
 

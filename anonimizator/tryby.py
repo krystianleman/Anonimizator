@@ -116,16 +116,16 @@ class SilnikAnonimowy(SilnikBezSejfu):
 
     def _miejsce_wyniku(self, a):
         # nazwa neutralna: oryginalna mogłaby zawierać dane, których nie ma w treści
-        kat = os.path.join(self.kat_ai, FOLDER_ANON)
-        zajete = {os.path.splitext(x)[0] for x in os.listdir(kat)} if os.path.isdir(kat) else set()
+        katalogi = (os.path.join(k, FOLDER_ANON) for k in (self.kat_ai, self.kat_przegladu))
+        zajete = {os.path.splitext(x)[0] for k in katalogi if os.path.isdir(k) for x in os.listdir(k)}
         n = 1
         while f"dokument_{n:03d}" in zajete:
             n += 1
         return FOLDER_ANON, f"dokument_{n:03d}"
 
-    def zatwierdz(self, a, pomin=False, zgoda_obiekty=False):
+    def zatwierdz(self, a, pomin=False, zgoda_obiekty=False, do_przejrzenia=False):
         try:
-            return super().zatwierdz(a, pomin, zgoda_obiekty)
+            return super().zatwierdz(a, pomin, zgoda_obiekty, do_przejrzenia)
         finally:
             self._zapomnij_mape()
             p = self.dane["pliki"][a.fid]

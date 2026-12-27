@@ -17,6 +17,8 @@ Na starcie wybiera się metodę:
 Formaty: `.docx`, `.txt`, `.md`, `.ods`, `.pdf` (od 0.6), a z zainstalowanym LibreOffice także `.xlsx` i `.doc`. Formatowanie zostaje (poza PDF), metadane
 i komentarze są usuwane, tak samo adresy linków i opisy obrazów. Zapomniane hasło: ekran blokady → „Zresetuj hasło” (po 24 h pracy komputera nowy, pusty sejf).
 
+**Cała partia jednym kliknięciem (od 0.7).** Przycisk „⚡ … wszystko jednym kliknięciem” przerabia wszystkie pliki z folderu bez okna sprawdzania. Wyniki nie trafiają do `2_Dla_AI`, tylko do `2_Do_przejrzenia (nieprzejrzane)`. Po partii program pokazuje listę: co gotowe, co ma uwagi (skan, obrazy) i czego nie zapisał (kontrola szczelności, obrazy, błąd). Przeczytane pliki przenosi do `2_Dla_AI` przycisk „Przejrzane”. **Nieprzejrzany plik może zawierać dane, których program nie wykrył.**
+
 Pliki dla AI mają neutralne nazwy (`dokument_001`), a powiązanie z oryginałem zostaje w programie.
 
 **Grafiki** (logo, zdjęcia, pieczątki, znaki wodne) program domyślnie usuwa z wersji dla AI – także z nagłówków i stopek; tekst z pól tekstowych zostaje. Nie wracają w gotowym dokumencie po przywróceniu danych. Opcję można wyłączyć (z sejfem: „Ustawienia”; w pozostałych trybach: pole na ekranie głównym).
@@ -34,7 +36,7 @@ Strony bez warstwy tekstu (skany) program czyta przez OCR, w całości na komput
 - **OCR Windows** – gdy Suryi nie ma albo karta jest zajęta; wymaga polskiego pakietu OCR (Ustawienia → Czas i język → Język).
   Na słabych kserokopiach myli się wyraźnie częściej.
 
-**Źle odczytane nazwisko lub numer nie zostanie ukryte**, dlatego dokument ze skanu zawsze otwiera okno sprawdzania.
+**Źle odczytane nazwisko lub numer nie zostanie ukryte**, dlatego dokument ze skanu otwiera okno sprawdzania, a przy pracy jednym kliknięciem trafia na listę „Do przejrzenia” z uwagą.
 
 Modeli Suryi (ok. 2 GB) nie ma w repozytorium ani w paczce programu. Pobiera je i ustawia skrypt:
 
