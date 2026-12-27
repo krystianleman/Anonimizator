@@ -14,15 +14,39 @@ Na starcie wybiera się metodę:
   - *z sejfem* – stały rejestr osób i oryginały zaszyfrowane AES-256-GCM, klucz z hasła (Argon2id), pendrive'a lub kodu na papierze,
   - *bez sejfu* – powiązania tylko w pamięci, do zamknięcia programu; gotowe dokumenty w `4_Gotowe`.
 
-Formaty: `.docx`, `.txt`, `.md`, `.ods`, a z zainstalowanym LibreOffice także `.xlsx` i `.doc`. Formatowanie zostaje, metadane
+Formaty: `.docx`, `.txt`, `.md`, `.ods`, `.pdf` (od 0.6), a z zainstalowanym LibreOffice także `.xlsx` i `.doc`. Formatowanie zostaje (poza PDF), metadane
 i komentarze są usuwane, tak samo adresy linków i opisy obrazów. Zapomniane hasło: ekran blokady → „Zresetuj hasło” (po 24 h pracy komputera nowy, pusty sejf).
 
 Pliki dla AI mają neutralne nazwy (`dokument_001`), a powiązanie z oryginałem zostaje w programie.
 
-**Obrazów, wykresów i osadzonych plików program nie czyta.** Gdy są w dokumencie, pokazuje ich listę i bez potwierdzenia nie tworzy wersji dla AI.
+**Grafiki** (logo, zdjęcia, pieczątki, znaki wodne) program domyślnie usuwa z wersji dla AI – także z nagłówków i stopek; tekst z pól tekstowych zostaje. Nie wracają w gotowym dokumencie po przywróceniu danych. Opcję można wyłączyć (z sejfem: „Ustawienia”; w pozostałych trybach: pole na ekranie głównym).
+
+**Obrazów (przy wyłączonej opcji), wykresów, SmartArt i osadzonych plików program nie czyta.** Gdy są w dokumencie, pokazuje ich listę i bez potwierdzenia nie tworzy wersji dla AI.
 
 Unieważniony klucz i stare hasło przestają otwierać sejf i jego kopie na dysku. Klucz główny się nie zmienia, więc kto wcześniej
 skopiował stary plik rejestru i ma stary klucz, nadal może go otworzyć.
+
+## Skany i OCR
+Z PDF powstaje **dokument Worda** z samym tekstem: układ jest uproszczony, a obrazy, pieczątki, podpisy i metadane nie przechodzą.
+Strony bez warstwy tekstu (skany) program czyta przez OCR, w całości na komputerze:
+
+- **Surya** na karcie NVIDIA – dokładniejsza, ok. 5 s na stronę, potrzebuje ok. 2,5 GB wolnej pamięci karty,
+- **OCR Windows** – gdy Suryi nie ma albo karta jest zajęta; wymaga polskiego pakietu OCR (Ustawienia → Czas i język → Język).
+  Na słabych kserokopiach myli się wyraźnie częściej.
+
+**Źle odczytane nazwisko lub numer nie zostanie ukryte**, dlatego dokument ze skanu zawsze otwiera okno sprawdzania.
+
+Modeli Suryi (ok. 2 GB) nie ma w repozytorium ani w paczce programu. Pobiera je i ustawia skrypt:
+
+```bat
+py -3.12 pobierz_ocr.py
+```
+
+Bez argumentu stawia je w `silniki\\odczyt_skanow\\surya` obok programu uruchamianego ze źródeł. Dla gotowego `.exe` podaj
+folder (`py -3.12 pobierz_ocr.py D:\\surya`) i wpisz tę ścieżkę do pliku `ocr_folder.txt` obok `Anonimizator.exe`.
+Źródła: [llama.cpp b13731](https://github.com/ggml-org/llama.cpp/releases/tag/b13731),
+[wagi Suryi](https://huggingface.co/datalab-to/surya-ocr-2.5-gguf), [surya-ocr](https://pypi.org/project/surya-ocr/).
+Wagi Suryi mają zmodyfikowaną licencję OpenRAIL-M z ograniczeniami użycia komercyjnego – przeczytaj ją przed użyciem w firmie.
 
 ## Znaczniki i relacje (od 0.5)
 Program pilnuje, kto jest kim, żeby AI nie pomyliła osób o wspólnym nazwisku lub imieniu.
@@ -99,7 +123,7 @@ Pomiar skuteczności i czasu: `porownanie\uruchom_gpu.cmd porownanie\odchudzanie
 
 ## Składniki innych autorów
 Gotowy program zawiera m.in.: FastPDN (CLARIN-PL, CC BY 4.0; zmiany opisują pliki `modele/*/NOTICE.txt`), spaCy, polanon
-i ONNX Runtime (MIT), model `pl_core_news_lg` (GNU GPL 3.0) oraz biblioteki NVIDIA CUDA (licencja NVIDIA). Każdy składnik zachowuje własną licencję.
+i ONNX Runtime (MIT), pypdfium2/PDFium (Apache 2.0 / BSD), Pillow (MIT-CMU), model `pl_core_news_lg` (GNU GPL 3.0) oraz biblioteki NVIDIA CUDA (licencja NVIDIA). Każdy składnik zachowuje własną licencję.
 
 ## Licencja
 Kod Anonimizatora: [GNU GPL 3.0](LICENSE). Składniki innych autorów zachowują własne licencje.

@@ -12,6 +12,8 @@ __pycache__/
 /porownanie/pip_cache/
 /porownanie/llama/
 /porownanie/modele/
+/silniki/
+/ocr_folder.txt
 /wydanie_stan.json
 /wydanie.json
 *.log

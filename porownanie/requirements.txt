@@ -44,6 +44,7 @@ onnxruntime==1.32.0
 openpyxl==3.1.5
 packaging==26.4
 pefile==2024.8.26
+pillow==13.0.0
 pl_core_news_lg @ https://github.com/explosion/spacy-models/releases/download/pl_core_news_lg-3.8.0/pl_core_news_lg-3.8.0-py3-none-any.whl#sha256=3bc7296cd4d67fa9ee0904b25401b0e9a9a772d5c4756edf54143a2ff4c9dcc0
 pl_core_news_md @ https://github.com/explosion/spacy-models/releases/download/pl_core_news_md-3.8.0/pl_core_news_md-3.8.0-py3-none-any.whl#sha256=4f433a556880c0b7ef01970e7c612c0e30103b893e6d26ed54672d8e056ad9b1
 polanon==0.5.2
@@ -55,6 +56,7 @@ pydantic_core==2.50.5
 Pygments==2.21.1
 pyinstaller==6.22.3
 pyinstaller-hooks-contrib==2026.11
+pypdfium2==5.16.1
 python-docx==1.2.0
 pywin32-ctypes==0.2.3
 PyYAML==6.0.5

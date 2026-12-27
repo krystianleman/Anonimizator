@@ -91,12 +91,20 @@ def main():
         with open(sc, "wb") as f:
             f.write(docx_z_obrazem("x"))
         fid = app.s.importuj_plik(sc)[0]
+        sprawdz("grafiki: przełącznik na ekranie anonimizacji, domyślnie włączony",
+                jest(app, "Usuwaj grafiki") and app.usun_grafiki.get())
+        pytan = len(pytania)
+        st = app._zatwierdz(app.s.analizuj(fid), False)
+        sprawdz("grafiki włączone: wersja dla AI bez pytania, wpis w dzienniku", st[0] == "gotowy" and len(pytania) == pytan
+                and "usunięto grafik z wersji dla AI: 1" in app.log_txt.get("1.0", "end"), str(st))
+        app.usun_grafiki.set(False)
         zwykle, tresc = gui.messagebox.askyesno, []
         gui.messagebox.askyesno = lambda *a, **k: tresc.append((a[1], k.get("default"))) and None
         nie = app._zatwierdz(app.s.analizuj(fid), False)
         gui.messagebox.askyesno = lambda *a, **k: True
         tak = app._zatwierdz(app.s.analizuj(fid), False)
         gui.messagebox.askyesno = zwykle
+        app.usun_grafiki.set(True)
         sprawdz("obraz: pytanie z listą, „Nie” nie tworzy pliku, „Tak” tworzy", nie[0] == "do_decyzji" and nie[1] is None
                 and tak[0] == "gotowy" and "obraz: image1.png" in tresc[0][0] and tresc[0][1] == "no", f"{nie} {tak} {tresc}")
         app._porzuc_pamiec()
@@ -120,6 +128,10 @@ def main():
         klik(app, "Pseudonimizacja")
         klik(app, "Z sejfem")
         sprawdz("nowy sejf założony i otwarty", app.s.rej.otwarty and jest(app, "Sejf otwarty"))
+        na_wierzchu = jest(app, "Usuwaj grafiki")
+        app._buduj_ustawienia()
+        sprawdz("z sejfem: przełącznik grafik tylko w „Ustawieniach”", not na_wierzchu and jest(app, "Usuwaj grafiki"))
+        app.zamknij_ustawienia()
         app.zablokuj()
         app.update()
         sprawdz("ekran blokady: przycisk resetu", jest(app, "Zresetuj hasło"))

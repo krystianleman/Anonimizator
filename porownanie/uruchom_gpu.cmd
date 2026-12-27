@@ -1,6 +1,7 @@
 @echo off
 rem Jak uruchom.cmd, ale venv_gpu (onnxruntime-gpu + CUDA; reszta pakietow z venv przez baza.pth)
-set "USERPROFILE=%~dp0dom"
+rem build (buduj.cmd) zostawia prawdziwy profil: PyInstaller szuka w nim Pythona ze Sklepu
+if not defined BEZ_DOM set "USERPROFILE=%~dp0dom"
 set "HF_HOME=%~dp0hf"
 set "PIP_CACHE_DIR=%~dp0pip_cache"
 set "TEMP=%~dp0tmp"

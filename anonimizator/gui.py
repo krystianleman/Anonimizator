@@ -50,7 +50,7 @@ Dlatego pendrive'y trzymaj tak jak oryginały dokumentacji – pod kluczem."""
 
 POMOC_OBIEG = f"""JAK TO DZIAŁA
 
-1. „Dodaj foldery źródłowe" – wskazujesz foldery z dokumentami pacjentów (Word .docx/.doc, arkusze .ods/.xlsx, tekst .txt/.md; PDF nie jest obsługiwany).
+1. „Dodaj foldery źródłowe" – wskazujesz foldery z dokumentami pacjentów (Word .docx/.doc, arkusze .ods/.xlsx, tekst .txt/.md, PDF także skany).
    Program kopiuje każdy plik do SEJFU (zaszyfrowany), wykrywa dane osobowe i tworzy wersję
    bez danych w folderze „2_Dla_AI", w podfolderze na każdego pacjenta (PACJENT_xxxx).
 2. Do modelu językowego wskazujesz folder jednego pacjenta – ma wtedy pełną historię tej osoby.
@@ -64,7 +64,11 @@ FORMAT WEJŚCIOWY = WYJŚCIOWY: plik .docx/.doc/.ods/.xlsx/.txt/.md daje wersję
    a gotowy dokument po przywróceniu danych ma format ORYGINAŁU – także gdy model odda inny format
    (np. .docx zamiast .doc). Formaty .doc i .xlsx program przetwarza przez konwersję (LibreOffice),
    więc wygląd może się nieznacznie różnić od oryginału. W .xlsx wstawione dane mają żółte tło komórki.
-   Pliki PDF nie są obsługiwane – program je pomija i zapisuje o tym informację w dzienniku.
+   PDF jest wyjątkiem: powstaje z niego Word (.docx) z samym tekstem, bez obrazów, pieczątek i podpisów. Skany czyta OCR:
+   Surya na karcie, jeśli ją pobrano (github.com/krystianleman/Anonimizator, „Skany i OCR”), inaczej słabszy OCR Windows.
+   Dokument ze skanu zawsze porównaj z oryginałem – źle odczytane nazwisko nie zostanie ukryte.
+GRAFIKI (logo, zdjęcia, pieczątki, znaki wodne) program domyślnie usuwa z wersji dla AI, więc nie ma ich też
+   w gotowym dokumencie po przywróceniu danych. Przełącznik: „Ustawienia”.
 
 Ten sam pacjent ma zawsze ten sam znacznik. Lewa (czerwona) część okna = prawdziwe dane,
 prawa (zielona) = to, co wolno pokazać AI. Program blokuje się po {BLOKADA_MIN} min bezczynności."""
@@ -318,6 +322,7 @@ class Aplikacja(tk.Tk):
             pass
         self.ostatnia_aktywnosc = time.time()
         self.sprawdzaj = tk.BooleanVar(value=self.ust.get("sprawdzaj", True))
+        self.usun_grafiki = tk.BooleanVar(value=self.ust.get("usuwaj_grafiki", True))
         for zd in ("<Key>", "<Motion>", "<Button>"):
             self.bind_all(zd, self._aktywnosc, add="+")
         self.after(30000, self._pilnuj_blokady)
@@ -589,6 +594,8 @@ class Aplikacja(tk.Tk):
                          ("📋 Kopiuj zdanie dla AI", self.kopiuj_zdanie),
                          ("➌ Przywróć dane z odpowiedzi AI", self.przywroc)):
             tk.Button(pasek, text=txt, font=FONT_B, command=cmd, padx=8, pady=4).pack(side="left", padx=4)
+        if not sejf:                # z sejfem przełącznik jest w „Ustawieniach”, za hasłem
+            self._pole_grafik(praca).pack(anchor="w", padx=12)
 
         panele = tk.PanedWindow(praca, orient="horizontal", sashwidth=6)
         panele.pack(fill="both", expand=True, padx=10)
@@ -632,6 +639,7 @@ class Aplikacja(tk.Tk):
         for txt, cmd in (("➊ Wybierz foldery i anonimizuj", self.importuj),
                          ("➋ Otwórz folder wyników", lambda: os.startfile(os.path.join(self.s.kat_ai, FOLDER_ANON)))):
             tk.Button(pasek, text=txt, font=FONT_B, command=cmd, padx=8, pady=4).pack(side="left", padx=4)
+        self._pole_grafik(self).pack(anchor="w", padx=12)
         prawa = tk.LabelFrame(self, text=" ✅ Zanonimizowane dokumenty ", font=FONT_B, fg=ZIELONY, bg=ZIELONY_TLO)
         prawa.pack(fill="both", expand=True, padx=10)
         self.drz_l = None
@@ -641,6 +649,10 @@ class Aplikacja(tk.Tk):
         self._panel_logu(self)
         self.odswiez()
         self.log("Anonimizacja: każdy dokument pokażę do sprawdzenia; danych nie da się potem przywrócić.")
+
+    def _pole_grafik(self, rodzic):
+        return tk.Checkbutton(rodzic, text="Usuwaj grafiki (logo, zdjęcia, pieczątki) z wersji dla AI",
+                              variable=self.usun_grafiki, command=self._zapisz_opcje)
 
     def _panel_logu(self, rodzic):
         dol = tk.LabelFrame(rodzic, text=" Co robię ", font=FONT_B)
@@ -760,6 +772,7 @@ class Aplikacja(tk.Tk):
         opcje.pack(fill="x", padx=16, pady=8)
         tk.Checkbutton(opcje, text="Sprawdzaj każdy dokument przed zapisem", variable=self.sprawdzaj,
                        command=self._zapisz_opcje).pack(anchor="w", padx=10, pady=4)
+        self._pole_grafik(opcje).pack(anchor="w", padx=10, pady=4)
 
     def zamknij_ustawienia(self):
         self.ust_otwarte = False
@@ -812,7 +825,7 @@ class Aplikacja(tk.Tk):
         d = self.s.dane
         self.drz_l.delete(*self.drz_l.get_children())
         stan = {"gotowy": "✔ wersja dla AI gotowa", "nowy": "… nieprzetworzony", "pominiety": "pominięty",
-                "do_decyzji": "⚠ obrazy – do decyzji", "wyciek": "⚠ DO POPRAWY (wykryto dane)"}
+                "do_decyzji": "⚠ obrazy/obiekty – do decyzji", "wyciek": "⚠ DO POPRAWY (wykryto dane)"}
         wezly = {}
         for pid, nazwa, tok in self.s.pacjenci():
             wezly[pid] = self.drz_l.insert("", "end", iid="p" + pid, text=f"👤 {nazwa}", values=(tok,), open=False)
@@ -841,6 +854,7 @@ class Aplikacja(tk.Tk):
     # ---------------- import ----------------
     def _zatwierdz(self, a, pomin):
         """Zapis wersji dla AI; obrazy i osadzone pliki przechodzą tylko po świadomej zgodzie."""
+        self.s.usun_grafiki = self.usun_grafiki.get()
         lista = [] if pomin else self.s.obiekty(a.fid)
         zgoda = bool(lista) and messagebox.askyesno(
             "Obrazy i osadzone pliki",
@@ -850,7 +864,12 @@ class Aplikacja(tk.Tk):
               "Tak – sprawdziłem, nie ma na nich danych: zapisz wersję dla AI razem z nimi.\n"
               "Nie – nie zapisuj (usuń je w Wordzie lub Calcu i zaimportuj plik ponownie).",
             icon="warning", default="no", parent=self)
-        return self.s.zatwierdz(a, pomin=pomin, zgoda_obiekty=zgoda)
+        wynik = self.s.zatwierdz(a, pomin=pomin, zgoda_obiekty=zgoda)
+        p = self.s.dane["pliki"][a.fid]
+        if p.get("usuniete_grafiki"):
+            zrodlo = os.path.basename(p.get("zrodlo") or p["nazwa"])
+            self.log(f"   {zrodlo}: usunięto grafik z wersji dla AI: {p['usuniete_grafiki']}")
+        return wynik
 
     def _zapytaj_o_imiennikow(self, a):
         """Pacjent dopasowany tylko po imieniu i nazwisku: ten sam człowiek czy imiennik?"""
@@ -884,17 +903,18 @@ class Aplikacja(tk.Tk):
             messagebox.showinfo("Import", "Brak zapamiętanych folderów źródłowych.")
             return
         self.log("Szukam plików w: " + "; ".join(zrodla))
-        pdfy = []
-        pliki, inne = self.s.zbierz_pliki(zrodla, pdfy)
-        for sc in pdfy:
-            self.log(f"Pominięto PDF (format niewspierany): {os.path.basename(sc)}", "blad")
+        pliki, inne = self.s.zbierz_pliki(zrodla)
+
+        def postep(opis):       # odczyt skanu trwa: komunikat ma być widoczny przed rozpoczęciem pracy
+            self.log("   " + opis)
+            self.update_idletasks()
         self.log(f"Znaleziono dokumentów do przetworzenia: {len(pliki)}"
                  + (f". Pominięte (nieobsługiwany format): " + ", ".join(f"{k} ×{v}" for k, v in inne.items())
                     if inne else ""))
         gotowe = pominiete = problemy = juz = 0
         for nr, sc in enumerate(pliki, 1):
             try:
-                fid, nowy = self.s.importuj_plik(sc)
+                fid, nowy = self.s.importuj_plik(sc, postep)
             except Exception as e:
                 self.log(f"[{nr}/{len(pliki)}] BŁĄD odczytu {os.path.basename(sc)}: {e}", "blad")
                 problemy += 1
@@ -1182,6 +1202,7 @@ class Aplikacja(tk.Tk):
 
     def _zapisz_opcje(self):
         self.ust["sprawdzaj"] = self.sprawdzaj.get()
+        self.ust["usuwaj_grafiki"] = self.usun_grafiki.get()
         zapisz_ustawienia(self.ust)
 
     def _aktywnosc(self, _e=None):

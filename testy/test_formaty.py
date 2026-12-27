@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Test formatów .ods / .doc / .xlsx / .docx / .txt / .md i blokady PDF na FIKCYJNYCH danych. Uruchom: py -3.12 testy\\test_formaty.py"""
+"""Test formatów .ods / .doc / .xlsx / .docx / .txt / .md na FIKCYJNYCH danych. Uruchom: py -3.12 testy\\test_formaty.py"""
 
 import io
 import os
@@ -152,8 +152,6 @@ def main():
         os.makedirs(zr)
         zrob_ods(os.path.join(zr, "ada.ods"))
         zrob_xlsx(os.path.join(zr, "helena.xlsx"))
-        # PDF: jawnie zablokowany (decyzja 2026-11-29) - nawet poprawny plik nie może trafić do sejfu
-        open(os.path.join(zr, "karta.pdf"), "wb").write(b"%PDF-1.4\nPacjent: Zygmunt Wojcik\n%%EOF")
         d = Document()
         d.add_paragraph(f"Pacjent: Zygmunt Wójcik, PESEL {P_ZYG}")
         d.add_paragraph("Zalecenia przekazano Zygmuntowi Wójcikowi.")
@@ -196,29 +194,14 @@ def main():
 
         s = Silnik(os.path.join(baza, "Dokumentacja AI"))
         s.zaloz("Testowe-Haslo-123!")
-        pdfy = []
-        pliki, inne = s.zbierz_pliki([zr], pdfy)
-        sprawdz("zbieranie: 6 obsługiwanych (.ods .xlsx .docx .doc .txt .md), PDF osobno jako zablokowany",
-                len(pliki) == 6 and len(pdfy) == 1 and os.path.basename(pdfy[0]) == "karta.pdf" and not inne,
-                f"{len(pliki)} {pdfy} {inne}")
-        try:
-            s.importuj_plik(os.path.join(zr, "karta.pdf"))
-            blokada = False
-        except IOError as e:
-            blokada = "Pominięto PDF (format niewspierany): karta.pdf" in str(e)
-        sprawdz("importuj_plik(PDF) odmawia z komunikatem po polsku", blokada)
 
+        pliki, inne = s.zbierz_pliki([zr])
         wyniki = {}
         for sc in pliki:
             n = os.path.basename(sc)
             fid, _ = s.importuj_plik(sc)
             a = s.analizuj(fid)
             wyniki[n] = (s.zatwierdz(a), a, fid)
-        sprawdz("PDF: brak wpisu w rejestrze plików, brak śladu w sejfie i w folderze dla AI",
-                not any("karta" in (p.get("nazwa") or "") for p in s.dane["pliki"].values())
-                and not any(f.lower().endswith(".pdf") for _k, _d, fs in os.walk(os.path.join(baza, "Dokumentacja AI"))
-                            for f in fs)
-                and sum(1 for p in s.dane["pliki"].values() if p["rodzaj"] == "oryginal") == 6)
         sprawdz("oryginały na dysku nietknięte (bajt w bajt)",
                 all(open(os.path.join(zr, n), "rb").read() == b for n, b in przed.items()))
 
@@ -364,7 +347,6 @@ def main():
         sprawdz("usuwanie oryginałów działa także dla .doc/.xlsx/.ods (porównanie z kopią oryginału w sejfie)",
                 sorted(usuniete) == sorted(["ada.ods", "bro.doc", "helena.xlsx", "zygmunt.docx", "zygmunt.txt",
                                             "zygmunt.md"]), str(usuniete))
-        sprawdz("PDF NIE został usunięty ani skopiowany", os.path.isfile(os.path.join(zr, "karta.pdf")))
     finally:
         shutil.rmtree(baza, ignore_errors=True)
 

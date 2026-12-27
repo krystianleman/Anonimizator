@@ -127,6 +127,7 @@ class Analiza:
 
 class Silnik:
     anonimowy = False
+    usun_grafiki = True      # logo, zdjęcia, pieczątki nie trafiają do wersji dla AI
 
     def __init__(self, folder):
         self.folder = folder
@@ -191,10 +192,9 @@ class Silnik:
 
     # ================= import =================
     @staticmethod
-    def zbierz_pliki(zrodla, pominiete=None):
+    def zbierz_pliki(zrodla):
         """Wszystkie pliki z folderów źródłowych (także podfolderów).
-        Zwraca (obsługiwane, Counter nieobsługiwanych rozszerzeń). Jawnie zablokowane formaty (PDF)
-        nie trafiają do Countera – ich ścieżki są dopisywane do listy `pominiete`."""
+        Zwraca (obsługiwane, Counter nieobsługiwanych rozszerzeń)."""
         ok, inne = [], Counter()
         for z in zrodla:
             for kat, _podk, pliki in os.walk(z):
@@ -204,17 +204,12 @@ class Silnik:
                     sc = os.path.join(kat, p)
                     if p.lower().endswith(D.OBSLUGIWANE):
                         ok.append(sc)
-                    elif p.lower().endswith(D.NIEWSPIERANE):
-                        if pominiete is not None:
-                            pominiete.append(sc)
                     else:
                         inne[os.path.splitext(p)[1].lower() or "(bez rozszerzenia)"] += 1
         return sorted(ok), inne
 
-    def importuj_plik(self, sciezka):
+    def importuj_plik(self, sciezka, postep=lambda opis: None):
         """Szyfruje plik do sejfu. Zwraca (fid, czy_nowy)."""
-        if sciezka.lower().endswith(D.NIEWSPIERANE):
-            raise IOError("Pominięto PDF (format niewspierany): " + os.path.basename(sciezka))
         with open(sciezka, "rb") as f:
             dane = f.read()
         h = sha256(dane)
@@ -222,6 +217,8 @@ class Silnik:
             if p.get("sha256") == h and p["rodzaj"] == "oryginal":
                 return fid, False
         nazwa = os.path.basename(sciezka)
+        if nazwa.lower().endswith(".pdf"):
+            return self._importuj_pdf(sciezka, nazwa, dane, h, postep)
         if nazwa.lower().endswith(D.DO_KONWERSJI):
             return self._importuj_konwertowany(sciezka, nazwa, dane, h)
         fid = self.do_sejfu(dane)
@@ -247,6 +244,22 @@ class Silnik:
         self.dane["pliki"][fid] = {"rodzaj": "oryginal", "nazwa": os.path.splitext(nazwa)[0] + ROBOCZY[ext],
                                    "zrodlo": sciezka, "sha256": h, "fid_oryg": fid_oryg,
                                    "format": ext,
+                                   "dodano": time.strftime("%Y-%m-%d %H:%M"), "osoba": None,
+                                   "dla_ai": None, "status": "nowy"}
+        self.zapisz()
+        return fid, True
+
+    def _importuj_pdf(self, sciezka, nazwa, dane, h, postep):
+        """PDF: do sejfu idą oryginał i robocza kopia .docx z samym tekstem. Wynik i gotowy dokument to .docx."""
+        from .pdf import do_docx
+        docx, uwagi = do_docx(dane, postep)
+        fid_oryg = self.do_sejfu(dane)
+        fid = self.do_sejfu(docx)
+        if self.z_sejfu(fid_oryg) != dane or self.z_sejfu(fid) != docx:
+            raise IOError("Kontrola zapisu w sejfie nie powiodła się: " + sciezka)
+        self.dane["pliki"][fid] = {"rodzaj": "oryginal", "nazwa": os.path.splitext(nazwa)[0] + ".docx",
+                                   "zrodlo": sciezka, "sha256": h, "fid_oryg": fid_oryg, "format": ".docx",
+                                   "uwagi_odczytu": uwagi,     # wymuszają okno sprawdzania
                                    "dodano": time.strftime("%Y-%m-%d %H:%M"), "osoba": None,
                                    "dla_ai": None, "status": "nowy"}
         self.zapisz()
@@ -367,7 +380,7 @@ class Silnik:
         dane = self.z_sejfu(fid)
         tekst = D.tekst_pliku(dane, p["nazwa"])
         osoby, ids = analizuj_tekst(tekst)
-        a = Analiza(fid, p["nazwa"], tekst, osoby, ids, [])
+        a = Analiza(fid, p["nazwa"], tekst, osoby, ids, [], uwagi=list(p.get("uwagi_odczytu", ())))
         for k, o in enumerate(osoby):
             pesele = sorted({i.klucz for i in ids if i.typ == "PESEL" and i.osoba == k})
             pesel = next((i.klucz for i in ids if i.typ == "PESEL" and i.osoba == k), None)
@@ -590,9 +603,17 @@ class Silnik:
         return sorted(wycieki)
 
     # ================= zatwierdzenie (zapis wersji dla AI) =================
+    def _dane_dla_ai(self, fid):
+        """(treść robocza, liczba usuniętych grafik) – z grafikami tylko przy wyłączonej opcji."""
+        dane = self.z_sejfu(fid)
+        if not self.usun_grafiki:
+            return dane, 0
+        from .grafiki import usun_grafiki
+        return usun_grafiki(dane, self.dane["pliki"][fid]["nazwa"])
+
     def obiekty(self, fid):
-        """Obrazy i osadzone pliki dokumentu, których program nie sprawdza."""
-        return D.obiekty_w_pliku(self.z_sejfu(fid), self.dane["pliki"][fid]["nazwa"])
+        """Obrazy i osadzone pliki, które weszłyby do wersji dla AI, a których program nie sprawdza."""
+        return D.obiekty_w_pliku(self._dane_dla_ai(fid)[0], self.dane["pliki"][fid]["nazwa"])
 
     def zatwierdz(self, a: Analiza, pomin=False, zgoda_obiekty=False):
         """Zapisuje osoby/znaczniki w rejestrze i tworzy plik w folderze dla AI.
@@ -602,11 +623,13 @@ class Silnik:
         stary = p.get("dla_ai")
         if stary and os.path.exists(os.path.join(self.kat_ai, stary)):
             os.remove(os.path.join(self.kat_ai, stary))
+        p.pop("usuniete_grafiki", None)
         if pomin:
             p.update(status="pominiety", dla_ai=None)
             self.zapisz()
             return "pominiety", None, []
-        lista = [] if zgoda_obiekty else self.obiekty(a.fid)
+        dane, grafik = self._dane_dla_ai(a.fid)
+        lista = [] if zgoda_obiekty else D.obiekty_w_pliku(dane, p["nazwa"])
         if lista:
             p.update(status="do_decyzji", dla_ai=None)
             self.zapisz()
@@ -653,7 +676,6 @@ class Silnik:
         # 2) zamiana w dokumencie
         mapa, nowe_tokeny = self.mapa_zamian(a)
         self.dane["tokeny"].update(nowe_tokeny)
-        dane = self.z_sejfu(a.fid)
         rx = self.regex_mapy(mapa)
         wyj, _licz, _ = D.zamien_plik(dane, p["nazwa"], rx, mapa.zamien, czysc=True)
         # 3) kontrola szczelności; znane wycieki osób dopisujemy i powtarzamy raz
@@ -692,7 +714,7 @@ class Silnik:
             n += 1
         with open(os.path.join(self.kat_ai, wzgl), "wb") as f:
             f.write(wyj)
-        p.update(status="gotowy", dla_ai=wzgl, osoba=a.pacjent)
+        p.update(status="gotowy", dla_ai=wzgl, osoba=a.pacjent, usuniete_grafiki=grafik)
         self.zapisz()
         return "gotowy", wzgl, []
 

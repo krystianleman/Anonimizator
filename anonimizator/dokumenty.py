@@ -18,10 +18,9 @@ from docx.oxml.ns import qn
 from lxml import etree
 
 W_P, W_T, W_R = qn("w:p"), qn("w:t"), qn("w:r")
-OBSLUGIWANE = (".docx", ".txt", ".md", ".ods", ".doc", ".xlsx")  # import ze źródeł
-OD_AI = OBSLUGIWANE                                              # odpowiedzi modelu (przywracanie)
+OBSLUGIWANE = (".docx", ".txt", ".md", ".ods", ".doc", ".xlsx", ".pdf")  # import ze źródeł
+OD_AI = tuple(x for x in OBSLUGIWANE if x != ".pdf")             # odpowiedzi modelu (przywracanie)
 DO_KONWERSJI = (".doc", ".xlsx")                                 # mają format roboczy (.docx / .ods)
-NIEWSPIERANE = (".pdf",)                                         # jawnie zablokowane (decyzja 2026-11-29)
 
 
 # ---------------- części dokumentu ----------------

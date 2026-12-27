@@ -4,7 +4,7 @@
 Zasada programu: format wejściowy = format wyjściowy. Formaty, których program nie edytuje wprost,
 mają format ROBOCZY: .doc -> .docx, .xlsx -> .ods. Anonimizujemy kopię roboczą, a gotowy plik
 (wersja dla AI i dokument po przywróceniu danych) konwertujemy z powrotem do formatu oryginału.
-PDF nie jest obsługiwany (decyzja 2026-11-29). Oryginał na dysku nigdy nie jest zmieniany."""
+PDF czyta pdf.py (do .docx). Oryginał na dysku nigdy nie jest zmieniany."""
 
 import os
 import shutil

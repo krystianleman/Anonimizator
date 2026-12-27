@@ -299,8 +299,9 @@ def odpowiedz_luzem():
 
 # ================= 3. obrazy i obiekty =================
 
-def bez_zgody(dane, nazwa):
+def bez_zgody(dane, nazwa, grafiki=True):
     s = SilnikAnonimowy(nowy_folder())
+    s.usun_grafiki = grafiki        # obrazy trafiają do decyzji tylko przy wyłączonym usuwaniu grafik
     fid, _a, st, wzgl, lista = przygotuj(s, dane, nazwa, zgoda=False)
     ile = sum(len(p) for _k, _d, p in os.walk(s.kat_ai))
     if st != "do_decyzji" or wzgl or not lista or ile or s.dane["pliki"][fid]["status"] != "do_decyzji":
@@ -541,10 +542,10 @@ def main():
         for k in (Silnik, SilnikBezSejfu, SilnikAnonimowy):
             proba(f"2. nazwy neutralne i niepowtarzalne ({k.__name__})", lambda k=k: nazwy_neutralne(k))
         proba("2. odpowiedź luzem trafia do swojego oryginału, poprawka zachowuje numer", odpowiedz_luzem)
-        proba("3. obraz w .docx: bez zgody nie ma pliku", lambda: bez_zgody(docx_z_obrazem("x"), "a.docx"))
+        proba("3. obraz w .docx: bez zgody nie ma pliku", lambda: bez_zgody(docx_z_obrazem("x"), "a.docx", grafiki=False))
         proba("3. obiekt OLE w .docx: bez zgody nie ma pliku", lambda: bez_zgody(docx_ole(), "a.docx"))
         proba("3. wykres w .docx: bez zgody nie ma pliku", lambda: bez_zgody(docx_wykres(), "a.docx"))
-        proba("3. obraz w .ods: bez zgody nie ma pliku", lambda: bez_zgody(ODS_OBRAZ, "a.ods"))
+        proba("3. obraz w .ods: bez zgody nie ma pliku", lambda: bez_zgody(ODS_OBRAZ, "a.ods", grafiki=False))
         proba("4. przypisy: ukryte i przywracane", przypisy)
         proba("4. people.xml", people)
         proba("4. customXml", custom_xml)

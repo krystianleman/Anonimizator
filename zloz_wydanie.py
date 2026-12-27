@@ -76,6 +76,10 @@ def main():
                 p = os.path.join(d, n)
                 z.write(p, os.path.relpath(p, DIST))
     starsze_do_kosza(WYDANIE, r"Anonimizator_(\d+(?:\.\d+)+)\.zip", ILE_WERSJI)
+    # lokalna ścieżka do Suryi: po spakowaniu ZIP, więc nie trafia do paczki
+    lokalna = os.path.join(TU, "ocr_folder.txt")
+    if os.path.isfile(lokalna):
+        shutil.copy(lokalna, biezaca)
     shutil.rmtree(ROB, ignore_errors=True)
     print(f"gotowe: {cel}, {os.path.getsize(cel) // 10 ** 6} MB")
 
