@@ -7,12 +7,11 @@ import os
 import re
 import secrets
 import shutil
-import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 
-from . import dokumenty as D
+from . import dokumenty as D, tymczasowe
 from .krypto import Rejestr
 from .odmiana import wszystkie_formy_osoby, formy_imienia, odmien_osobe
 from .wykrywanie import analizuj_tekst, pesel_ok, OsobaKand, Identyfikator
@@ -40,6 +39,17 @@ ZDANIE_DLA_AI = (
 
 def sha256(dane):
     return hashlib.sha256(dane).hexdigest()
+
+
+def bezpieczna_nazwa(nazwa):
+    """Nazwa pliku bez znaków ścieżki – wartość znacznika (data „12/03”, adres) może je zawierać."""
+    rdzen, ext = os.path.splitext(nazwa)
+    if re.search(r'[\\/:*?"<>|\s]', ext):       # kropka z wartości, nie rozszerzenie
+        rdzen, ext = nazwa, ""
+    rdzen = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", rdzen).strip(" .")[:150] or "dokument"
+    if re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\..*)?", rdzen, re.I):
+        rdzen = "_" + rdzen
+    return rdzen + ext
 
 
 def nowy_rejestr_danych():
@@ -349,6 +359,7 @@ class Silnik:
         for i in a.ids:
             if i.ukryj:
                 szukane.add(i.tekst)
+        szukane |= {re.sub(r"\s+", " ", t.strip()) for t, _pid in a.reczne if t.strip()}
         return szukane
 
     def kontrola(self, dane_wyj: bytes, nazwa, a: Analiza):
@@ -372,9 +383,14 @@ class Silnik:
         return sorted(wycieki)
 
     # ================= zatwierdzenie (zapis wersji dla AI) =================
-    def zatwierdz(self, a: Analiza, pomin=False):
+    def obiekty(self, fid):
+        """Obrazy i osadzone pliki dokumentu, których program nie sprawdza."""
+        return D.obiekty_w_pliku(self.z_sejfu(fid), self.dane["pliki"][fid]["nazwa"])
+
+    def zatwierdz(self, a: Analiza, pomin=False, zgoda_obiekty=False):
         """Zapisuje osoby/znaczniki w rejestrze i tworzy plik w folderze dla AI.
-        Zwraca (status, ścieżka_lub_None, lista_wycieków)."""
+        Zwraca (status, ścieżka_lub_None, lista_wycieków). Dokument z obrazami lub obiektami bez
+        zgoda_obiekty=True dostaje status „do_decyzji” (lista = obiekty) i nie powstaje."""
         p = self.dane["pliki"][a.fid]
         stary = p.get("dla_ai")
         if stary and os.path.exists(os.path.join(self.kat_ai, stary)):
@@ -383,6 +399,11 @@ class Silnik:
             p.update(status="pominiety", dla_ai=None)
             self.zapisz()
             return "pominiety", None, []
+        lista = [] if zgoda_obiekty else self.obiekty(a.fid)
+        if lista:
+            p.update(status="do_decyzji", dla_ai=None)
+            self.zapisz()
+            return "do_decyzji", None, lista
         # 1) nowe osoby do rejestru + zapamiętane formy
         for k, o in enumerate(a.osoby):
             pid = a.pid_osob[k]
@@ -435,8 +456,8 @@ class Silnik:
             p.update(status="wyciek", dla_ai=None, osoba=a.pacjent)
             self.zapisz()
             return "wyciek", None, wycieki
-        # 4) zapis pliku dla AI: folder na osobę, nazwa pliku też bez danych
-        pod, rdzen = self._miejsce_wyniku(a, p["nazwa"], mapa, rx)
+        # 4) zapis pliku dla AI: folder na osobę, nazwa pliku neutralna
+        pod, rdzen = self._miejsce_wyniku(a)
         ext = fmt
         os.makedirs(os.path.join(self.kat_ai, pod), exist_ok=True)
         wzgl = os.path.join(pod, rdzen + ext)
@@ -450,15 +471,19 @@ class Silnik:
         self.zapisz()
         return "gotowy", wzgl, []
 
-    def _miejsce_wyniku(self, a, nazwa, mapa, rx):
-        """(podfolder w 2_Dla_AI, nazwa pliku bez rozszerzenia)."""
+    def _miejsce_wyniku(self, a):
+        """(podfolder w 2_Dla_AI, nazwa pliku bez rozszerzenia). Oryginalna nazwa może zawierać dane,
+        więc plik dostaje numer; powiązanie z oryginałem jest tylko w rejestrze. Numer nie powtarza się
+        w całym folderze, bo odpowiedź AI bywa wrzucana bez podfolderu pacjenta."""
         pod = f"PACJENT_{a.pacjent}" if a.pacjent else BEZ_PACJENTA
-        rdzen = os.path.splitext(nazwa)[0]
-        rdzen = rx.sub(lambda m: mapa[m.group(0)], rdzen.replace("_", " "))
-        rdzen = re.sub(r'[\\/:*?"<>|]', "_", rdzen).strip() or "dokument"
-        if self.kontrola(rdzen.encode("utf-8"), "x.txt", a):
-            rdzen = "dokument"
-        return pod, rdzen
+        p = self.dane["pliki"][a.fid]
+        if not p.get("nr_ai"):
+            numery = [x.get("nr_ai") or 0 for x in self.dane["pliki"].values()]
+            for kat0 in (self.kat_ai, self.kat_od_ai):
+                for _kat, _podk, pliki in os.walk(kat0):
+                    numery += [int(m.group(1)) for m in (re.match(r"dokument_(\d{3,9})\b", n) for n in pliki) if m]
+            p["nr_ai"] = max(numery, default=0) + 1
+        return pod, f"dokument_{p['nr_ai']:03d}"
 
     # ================= przywracanie =================
     def przywroc_dane(self, dane, nazwa, tlo_komorki=False):
@@ -533,9 +558,12 @@ class Silnik:
             pid = pacjenci.most_common(1)[0][0]
         nowa_nazwa = RX_TOKEN.sub(lambda mm: (self.dane["tokeny"].get("[" + mm.group(1).upper() + "]") or
                                               {"wartosc": mm.group(0)})["wartosc"], nazwa)
+        nowa_nazwa = bezpieczna_nazwa(nowa_nazwa)
+        oryginal = orig["nazwa"] if orig else None
         fid = self.do_sejfu(wyj)
         self.dane["pliki"][fid] = {"rodzaj": "gotowy", "nazwa": nowa_nazwa, "zrodlo": None, "sha256": sha256(wyj),
                                    "dodano": time.strftime("%Y-%m-%d %H:%M"), "osoba": pid, "status": "gotowy",
+                                   "oryginal": oryginal,
                                    "format": ext_cel, "uwaga_formatu": uwaga_formatu,
                                    "z_pliku": os.path.relpath(sciezka, self.kat_od_ai), "nieznane": nieznane}
         self.zapisz()
@@ -547,7 +575,7 @@ class Silnik:
             docel = os.path.join(cel, f"{os.path.splitext(nazwa)[0]} ({n}){os.path.splitext(nazwa)[1]}")
             n += 1
         shutil.move(sciezka, docel)
-        return {"fid": fid, "nazwa": nowa_nazwa, "zamian": licz, "nieznane": nieznane, "pacjent": pid,
+        return {"fid": fid, "nazwa": nowa_nazwa, "oryginal": oryginal, "zamian": licz, "nieznane": nieznane, "pacjent": pid,
                 "przeniesiony": docel,
                 "format": ext_cel, "uwaga_formatu": uwaga_formatu}
 
@@ -575,24 +603,24 @@ class Silnik:
 
     def otworz_tymczasowo(self, fid):
         if not self.kat_tmp:
-            self.kat_tmp = tempfile.mkdtemp(prefix="anonimizator_")
+            self.kat_tmp = tymczasowe.Folder("anonimizator_")
         nazwa = re.sub(r'[\\/:*?"<>|]', "_", self.dane["pliki"][fid]["nazwa"])
-        sc = os.path.join(self.kat_tmp, nazwa)
+        sc = os.path.join(self.kat_tmp.sciezka, nazwa)
         self.eksportuj(fid, sc)
         os.startfile(sc)
         return sc
 
     def usun_tymczasowe(self):
-        if not self.kat_tmp or not os.path.isdir(self.kat_tmp):
+        if not self.kat_tmp:
             return []
         pozostale = []
-        for p in os.listdir(self.kat_tmp):
+        for p in self.kat_tmp.pliki():
             try:
-                os.remove(os.path.join(self.kat_tmp, p))
+                os.remove(os.path.join(self.kat_tmp.sciezka, p))
             except OSError:
                 pozostale.append(p)
         if not pozostale:
-            shutil.rmtree(self.kat_tmp, ignore_errors=True)
+            self.kat_tmp.usun()
             self.kat_tmp = None
         return pozostale
 

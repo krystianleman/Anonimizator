@@ -7,7 +7,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
-from . import warstwy
+from . import tymczasowe, warstwy
 from . import WERSJA
 from .reset import Reset, odloz_sejf, opis_czasu
 from .tryby import SilnikBezSejfu, SilnikAnonimowy, FOLDER_ANON
@@ -808,7 +808,7 @@ class Aplikacja(tk.Tk):
         d = self.s.dane
         self.drz_l.delete(*self.drz_l.get_children())
         stan = {"gotowy": "✔ wersja dla AI gotowa", "nowy": "… nieprzetworzony", "pominiety": "pominięty",
-                "wyciek": "⚠ DO POPRAWY (wykryto dane)"}
+                "do_decyzji": "⚠ obrazy – do decyzji", "wyciek": "⚠ DO POPRAWY (wykryto dane)"}
         wezly = {}
         for pid, nazwa, tok in self.s.pacjenci():
             wezly[pid] = self.drz_l.insert("", "end", iid="p" + pid, text=f"👤 {nazwa}", values=(tok,), open=False)
@@ -822,7 +822,12 @@ class Aplikacja(tk.Tk):
             ikona = "📄 oryginał: " if p["rodzaj"] == "oryginal" else "📝 GOTOWY: "
             info = stan.get(p["status"], p["status"]) if p["rodzaj"] == "oryginal" else \
                 ("⚠ nieznane znaczniki" if p.get("nieznane") else "do dokumentacji")
-            self.drz_l.insert(rodzic, "end", iid="f" + fid, text=ikona + p["nazwa"], values=(info,))
+            opis = p["nazwa"]
+            if p["rodzaj"] == "oryginal" and p.get("dla_ai"):
+                opis += f"  → {os.path.splitext(os.path.basename(p['dla_ai']))[0]}"
+            elif p.get("oryginal"):
+                opis += f"  ← {p['oryginal']}"
+            self.drz_l.insert(rodzic, "end", iid="f" + fid, text=ikona + opis, values=(info,))
 
     def otworz_prawy(self, _e):
         iid = self.drz_p.focus()
@@ -830,6 +835,19 @@ class Aplikacja(tk.Tk):
             os.startfile(iid.split("|", 1)[1])
 
     # ---------------- import ----------------
+    def _zatwierdz(self, a, pomin):
+        """Zapis wersji dla AI; obrazy i osadzone pliki przechodzą tylko po świadomej zgodzie."""
+        lista = [] if pomin else self.s.obiekty(a.fid)
+        zgoda = bool(lista) and messagebox.askyesno(
+            "Obrazy i osadzone pliki",
+            f"{a.nazwa}\n\nTego program NIE sprawdza ani nie ukrywa:\n• " + "\n• ".join(lista[:12])
+            + (f"\n…i jeszcze {len(lista) - 12}" if len(lista) > 12 else "")
+            + "\n\nNa skanie, pieczątce, zdjęciu lub wykresie mogą być dane osobowe. Obejrzyj je w oryginale.\n\n"
+              "Tak – sprawdziłem, nie ma na nich danych: zapisz wersję dla AI razem z nimi.\n"
+              "Nie – nie zapisuj (usuń je w Wordzie lub Calcu i zaimportuj plik ponownie).",
+            icon="warning", default="no", parent=self)
+        return self.s.zatwierdz(a, pomin=pomin, zgoda_obiekty=zgoda)
+
     def importuj(self, zapamietane=False):
         zrodla = list(self.s.dane.get("zrodla", []))
         if not zapamietane:
@@ -885,7 +903,7 @@ class Aplikacja(tk.Tk):
                 self.log("Import przerwany przez użytkownika. Pozostałe pliki – przy następnym imporcie.", "blad")
                 break
             try:
-                st, wzgl, wyc = self.s.zatwierdz(a, pomin=(decyzja == "pomin"))
+                st, wzgl, wyc = self._zatwierdz(a, decyzja == "pomin")
             except Exception as e:
                 self.log(f"   BŁĄD przy zapisie wersji dla AI ({p['nazwa']}): {e}", "blad")
                 problemy += 1
@@ -896,6 +914,10 @@ class Aplikacja(tk.Tk):
             elif st == "pominiety":
                 pominiete += 1
                 self.log("   pominięto (bez wersji dla AI)")
+            elif st == "do_decyzji":
+                problemy += 1
+                self.log(f"   ⚠ NIE zapisano wersji dla AI – dokument ma niesprawdzone obrazy lub pliki: {', '.join(wyc)}. "
+                         "Usuń je z dokumentu albo zaimportuj go ponownie i potwierdź, że nie ma na nich danych.", "blad")
             else:
                 problemy += 1
                 self.log(f"   ⚠ NIE zapisano wersji dla AI – w wyniku zostały dane: {', '.join(wyc)}. "
@@ -950,7 +972,8 @@ class Aplikacja(tk.Tk):
                 continue
             kto = self.s.nazwa_osoby(r["pacjent"]) if r["pacjent"] else "bez pacjenta"
             cel = "sejf" if self.tryb == "sejf" else "4_Gotowe"
-            self.log(f"✔ {r['nazwa']} → {cel} ({kto}), przywrócono danych: {r['zamian']}", "ok")
+            skad = f" (z: {r['oryginal']})" if r["oryginal"] else ""
+            self.log(f"✔ {r['nazwa']}{skad} → {cel} ({kto}), przywrócono danych: {r['zamian']}", "ok")
             if r["nieznane"]:
                 self.log(f"   ⚠ nieznane znaczniki (model je wymyślił lub zmienił): {', '.join(r['nieznane'])}",
                          "blad")
@@ -1001,8 +1024,13 @@ class Aplikacja(tk.Tk):
                 return
             o = OknoSprawdzania(self, self.s, a, 1, 1)
             if o.decyzja in ("zapisz", "pomin"):
-                st, wzgl, wyc = self.s.zatwierdz(a, pomin=(o.decyzja == "pomin"))
-                self.log(f"{p['nazwa']}: {st} {wzgl or ''} {', '.join(wyc)}", "ok" if st != "wyciek" else "blad")
+                try:
+                    st, wzgl, wyc = self._zatwierdz(a, o.decyzja == "pomin")
+                except Exception as e:
+                    self.log(f"BŁĄD przy zapisie wersji dla AI ({p['nazwa']}): {e}", "blad")
+                    return
+                self.log(f"{p['nazwa']}: {st.replace('_', ' ')} {wzgl or ''} {', '.join(wyc)}",
+                         "ok" if st in ("gotowy", "pominiety") else "blad")
                 self.odswiez()
         elif co == "ai":
             os.startfile(os.path.join(self.s.kat_ai, p["dla_ai"]))
@@ -1100,6 +1128,7 @@ class Aplikacja(tk.Tk):
                                                  "sejfu.", parent=okno):
                 self.s.rej.usun_slot(s["id"])
                 self.log(f"Unieważniono klucz „{s['nazwa']}”.", "ok")
+                self._ostrzez_o_kopiach()
                 okno.destroy()
 
         tk.Button(okno, text="Unieważnij wybrany (zgubiony)", command=uniewaznij).pack(pady=10)
@@ -1109,6 +1138,12 @@ class Aplikacja(tk.Tk):
         if o.wynik:
             self.s.rej.zmien_haslo(o.wynik)
             self.log("Hasło zmienione.", "ok")
+            self._ostrzez_o_kopiach()
+
+    def _ostrzez_o_kopiach(self):
+        if self.s.rej.kopie_nieodswiezone:
+            self.log("⚠ W tych kopiach rejestru stary klucz lub hasło może nadal działać (plik zajęty albo uszkodzony): "
+                     + ", ".join(self.s.rej.kopie_nieodswiezone), "blad")
 
     def zmien_folder(self):
         self.zablokuj(cicho=True)
@@ -1170,6 +1205,7 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    tymczasowe.sprzataj()  # foldery z jawnym tekstem po awarii
     warstwy.rozgrzej()     # modele ładują się w tle, przed pierwszą analizą
     Aplikacja().mainloop()
 

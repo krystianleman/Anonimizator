@@ -85,6 +85,20 @@ def main():
         sprawdz("anonimizacja: podgląd obowiązkowy mimo wyłączonej opcji, bez wyboru pacjenta",
                 okna == [(0, True), (0, True)], str(okna))
         sprawdz("anonimizacja: nie ma blokady po bezczynności", app.tryb == "anon" and app.s.rej.otwarty)
+        # obrazy: decyzja użytkownika
+        from test_bezpieczenstwo import docx_z_obrazem
+        sc = os.path.join(baza, "z_obrazem.docx")
+        with open(sc, "wb") as f:
+            f.write(docx_z_obrazem("x"))
+        fid = app.s.importuj_plik(sc)[0]
+        zwykle, tresc = gui.messagebox.askyesno, []
+        gui.messagebox.askyesno = lambda *a, **k: tresc.append((a[1], k.get("default"))) and None
+        nie = app._zatwierdz(app.s.analizuj(fid), False)
+        gui.messagebox.askyesno = lambda *a, **k: True
+        tak = app._zatwierdz(app.s.analizuj(fid), False)
+        gui.messagebox.askyesno = zwykle
+        sprawdz("obraz: pytanie z listą, „Nie” nie tworzy pliku, „Tak” tworzy", nie[0] == "do_decyzji" and nie[1] is None
+                and tak[0] == "gotowy" and "obraz: image1.png" in tresc[0][0] and tresc[0][1] == "no", f"{nie} {tak} {tresc}")
         app._porzuc_pamiec()
         app.ekran_wyboru()
 

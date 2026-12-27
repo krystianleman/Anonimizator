@@ -9,7 +9,8 @@ PDF nie jest obsługiwany (decyzja 2026-11-29). Oryginał na dysku nigdy nie jes
 import os
 import shutil
 import subprocess
-import tempfile
+
+from . import tymczasowe
 
 KANDYDACI_SOFFICE = (
     r"C:\Program Files\LibreOffice\program\soffice.exe",
@@ -51,7 +52,8 @@ def konwertuj(dane: bytes, z_ext: str, do_ext: str) -> bytes:
     if not soffice:
         raise BladKonwersji(f"Do plików {z_ext}/{do_ext} potrzebny jest LibreOffice (nie znaleziono). "
                             "Zainstaluj go albo zapisz plik w nowszym formacie (.docx / .ods) i zaimportuj ponownie.")
-    kat = tempfile.mkdtemp(prefix="anon_konw_")
+    folder = tymczasowe.Folder("anon_konw_")
+    kat = folder.sciezka
     try:
         we = os.path.join(kat, "wejscie" + z_ext)
         with open(we, "wb") as f:
@@ -78,7 +80,7 @@ def konwertuj(dane: bytes, z_ext: str, do_ext: str) -> bytes:
         with open(wy, "rb") as f:
             return f.read()
     finally:
-        shutil.rmtree(kat, ignore_errors=True)
+        folder.usun()
 
 
 def na_roboczy(dane: bytes, nazwa: str) -> bytes:

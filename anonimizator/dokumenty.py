@@ -8,9 +8,14 @@ fragment, a nowy tekst wstawia do pierwszego kawałka (zachowując jego format).
 import copy
 import io
 import re
+import zipfile
+from html import unescape
+from urllib.parse import unquote
 
 from docx import Document
+from docx.oxml import parse_xml
 from docx.oxml.ns import qn
+from lxml import etree
 
 W_P, W_T, W_R = qn("w:p"), qn("w:t"), qn("w:r")
 OBSLUGIWANE = (".docx", ".txt", ".md", ".ods", ".doc", ".xlsx")  # import ze źródeł
@@ -22,16 +27,29 @@ NIEWSPIERANE = (".pdf",)                                         # jawnie zablok
 # ---------------- części dokumentu ----------------
 
 def _czesci_xml(doc):
-    """Wszystkie części XML z tekstem: treść, nagłówki, stopki, przypisy, komentarze."""
+    """Wszystkie części XML z tekstem: treść, nagłówki, stopki, przypisy, komentarze.
+    Części, których python-docx nie rozbiera (przypisy, people.xml…), rozbieramy tu raz na dokument."""
     widziane = set()
-    for rel_part in doc.part.package.iter_parts():
-        nazwa = str(rel_part.partname)
-        if not nazwa.startswith("/word/") or not hasattr(rel_part, "_element"):
+    for part in doc.part.package.iter_parts():
+        nazwa = str(part.partname)
+        if id(part) in widziane or not nazwa.lower().endswith(".xml") or nazwa.startswith(("/docProps/", "/customXml/")):
             continue
-        if id(rel_part) in widziane:
+        widziane.add(id(part))
+        if hasattr(part, "_element"):
+            yield nazwa, part._element
             continue
-        widziane.add(id(rel_part))
-        yield nazwa, rel_part._element
+        if not hasattr(part, "_drzewo"):
+            part._drzewo = parse_xml(part.blob)
+        yield nazwa, part._drzewo
+
+
+def _zapisz_docx(doc):
+    for part in doc.part.package.iter_parts():
+        if hasattr(part, "_drzewo"):
+            part._blob = etree.tostring(part._drzewo, xml_declaration=True, encoding="UTF-8", standalone=True)
+    bufor = io.BytesIO()
+    doc.save(bufor)
+    return bufor.getvalue()
 
 
 def _akapity(element):
@@ -48,6 +66,77 @@ def _akapity(element):
         if ts:
             wynik.append(ts)
     return wynik
+
+
+NS_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+NS_VML = "{urn:schemas-microsoft-com:vml}"
+NS_OFFICE = "{urn:schemas-microsoft-com:office:office}"
+# pola Worda, których treścią jest adres lub ścieżka
+POLA_Z_ADRESEM = re.compile(r"\s*(?:HYPERLINK|INCLUDEPICTURE|INCLUDETEXT|LINK|DDE|DDEAUTO|DATABASE|IMPORT|INCLUDE)\b", re.I)
+POLE_WEWNETRZNE = re.compile(r'\s*HYPERLINK\s+\\l\s+("[^"]*"|\S+)', re.I)
+
+
+def _nazwa(el):
+    return etree.QName(el).localname if isinstance(el.tag, str) else ""
+
+
+def _neutralne_pole(instr):
+    """Treść pola bez adresu; None = pole bez adresu, zostaje jak jest."""
+    if not POLA_Z_ADRESEM.match(instr):
+        return None
+    m = POLE_WEWNETRZNE.match(instr)
+    return f" HYPERLINK \\l {m.group(1)} " if m else ' HYPERLINK "about:blank" '
+
+
+def _usun_adresy_i_opisy(doc):
+    """Adresy linków zewnętrznych, opisy obrazów, ścieżki szablonów i części z danymi spoza treści."""
+    pakiet = doc.part.package
+    for part in [pakiet] + list(pakiet.iter_parts()):
+        for rid, rel in list(part.rels.items()):
+            if rel.reltype.endswith(("/customXml", "/custom-properties", "/attachedTemplate", "/mailMergeSource",
+                                     "/mailMergeHeaderSource", "/recipientData")):
+                del part.rels[rid]
+            elif rel.is_external:
+                rel._target = "about:blank"
+    for _nazwa_czesci, el in _czesci_xml(doc):
+        for tag in ("w:attachedTemplate", "w:docVars", "w:mailMerge", "w:tblCaption", "w:tblDescription"):
+            for x in list(el.iter(qn(tag))):
+                x.getparent().remove(x)
+        stos = []
+        for x in el.iter():
+            n = _nazwa(x)
+            if n in ("docPr", "cNvPr"):
+                for a in ("descr", "title"):
+                    x.attrib.pop(a, None)
+                if "name" in x.attrib:
+                    x.set("name", "obiekt " + x.get("id", ""))
+            elif n in ("hlinkClick", "hlinkHover"):
+                x.attrib.pop("tooltip", None)
+            elif n == "hyperlink":
+                x.attrib.pop(qn("w:tooltip"), None)
+            elif x.tag is not etree.Comment and isinstance(x.tag, str) and x.tag.startswith(NS_VML):
+                for a in ("alt", "title", "href", NS_OFFICE + "title", NS_OFFICE + "href"):
+                    x.attrib.pop(a, None)
+            elif n == "fldSimple":
+                nowe = _neutralne_pole(x.get(qn("w:instr")) or "")
+                if nowe is not None:
+                    x.set(qn("w:instr"), nowe)
+            elif n == "fldChar":
+                rodzaj = x.get(qn("w:fldCharType"))
+                if rodzaj == "begin":
+                    stos.append([])
+                elif stos and rodzaj in ("separate", "end"):
+                    kawalki = stos[-1]      # treść pola bywa podzielona na kilka kawałków
+                    nowe = _neutralne_pole("".join(k.text or "" for k in kawalki)) if kawalki else None
+                    if nowe is not None:
+                        for k in kawalki:
+                            k.text = ""
+                        kawalki[0].text = nowe
+                    stos[-1] = []
+                    if rodzaj == "end":
+                        stos.pop()
+            elif n == "instrText" and stos:
+                stos[-1].append(x)
 
 
 def wyczysc_metadane_i_slady(doc):
@@ -68,14 +157,16 @@ def wyczysc_metadane_i_slady(doc):
         nazwa = str(part.partname)
         if nazwa == "/docProps/app.xml":
             try:
-                from lxml import etree
                 root = etree.fromstring(part.blob)
                 for el in list(root):
                     if etree.QName(el).localname in ("Company", "Manager"):
                         el.text = ""
+                    elif etree.QName(el).localname in ("Template", "HyperlinkBase", "HLinks", "TitlesOfParts", "HeadingPairs"):
+                        root.remove(el)
                 part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
             except Exception:
                 pass
+    _usun_adresy_i_opisy(doc)
     for nazwa, el in _czesci_xml(doc):
         # śledzone zmiany: usunięte fragmenty precz, wstawione – zaakceptuj
         for tag in ("w:del", "w:moveFrom"):
@@ -89,6 +180,11 @@ def wyczysc_metadane_i_slady(doc):
                     rodzic.insert(idx, dziecko)
                     idx += 1
                 rodzic.remove(x)
+        # pozostałe ślady z autorem (zmiany formatu, wiersze i komórki tabel, zakresy przeniesień)
+        for x in list(el.iter()):
+            if isinstance(x.tag, str) and (x.get(qn("w:author")) is not None or x.tag.startswith(qn("w:move"))) \
+                    and _nazwa(x) != "comment" and x.getparent() is not None:
+                x.getparent().remove(x)
         # komentarze
         for tag in ("w:commentRangeStart", "w:commentRangeEnd"):
             for x in list(el.iter(qn(tag))):
@@ -97,12 +193,69 @@ def wyczysc_metadane_i_slady(doc):
             r = x.getparent()
             if r is not None and r.getparent() is not None:
                 r.getparent().remove(r)
-        if nazwa.endswith(("comments.xml", "people.xml", "commentsExtended.xml", "commentsIds.xml")):
+        if nazwa.rsplit("/", 1)[-1].startswith(("comments", "people")):
             for x in list(el):
                 el.remove(x)
 
 
+# ---------------- obrazy i obiekty, których program nie czyta ----------------
+
+def obiekty_w_pliku(dane: bytes, nazwa: str) -> list:
+    """Obrazy, wykresy i osadzone pliki: program ich nie sprawdza, więc decyduje użytkownik."""
+    if nazwa.lower().endswith(".ods"):
+        from .ods import obiekty_ods
+        return obiekty_ods(dane)
+    if not nazwa.lower().endswith(".docx"):
+        return []
+    wynik = []
+    with zipfile.ZipFile(io.BytesIO(dane)) as z:
+        for n in z.namelist():
+            m, krotka = n.lower(), n.rsplit("/", 1)[-1]
+            if n.endswith("/") or "thumbnail" in m or m.endswith((".rels", ".odttf")) or "printersettings" in m:
+                continue
+            if "/media/" in m:
+                wynik.append("obraz: " + krotka)
+            elif re.search(r"/charts/chart[^/]*\.xml$", m):
+                wynik.append("wykres: " + krotka)
+            elif re.search(r"/diagrams/data[^/]*\.xml$", m):
+                wynik.append("schemat SmartArt: " + krotka)
+            elif "/embeddings/" in m or "afchunk" in m or not m.endswith(".xml"):
+                wynik.append("osadzony plik: " + krotka)
+    return wynik
+
+
 # ---------------- tekst ----------------
+
+class BladOdczytu(ValueError):
+    """Komunikat jest od razu zrozumiały dla użytkownika."""
+
+
+def odczytaj_tekst(dane: bytes) -> str:
+    """Plik tekstowy w UTF-8, UTF-16/32 (ze znacznikiem BOM), Windows-1250 albo ISO-8859-2; inny = odmowa."""
+    blad = BladOdczytu("Nie rozpoznaję kodowania tego pliku tekstowego. Zapisz go ponownie jako UTF-8 i zaimportuj jeszcze raz.")
+    try:
+        if dane.startswith((b"\xff\xfe\0\0", b"\0\0\xfe\xff")):
+            return dane.decode("utf-32")
+        if dane.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return dane.decode("utf-16")
+        if b"\0" in dane:
+            raise blad
+        try:
+            return dane.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            tekst = dane.decode("cp1250")
+    except UnicodeDecodeError:
+        raise blad from None
+    if re.search(r"[^\W\d_][±¶Ľ¦¬]|[±¶Ľ¦¬][a-ząćęłńóśźż]", tekst):      # ą, ś, ź z ISO-8859-2 czytane jako Windows-1250
+        try:
+            tekst = dane.decode("iso-8859-2")
+        except UnicodeDecodeError:
+            raise blad from None
+    if re.search(r"[\x00-\x08\x0e-\x1f\x80-\x9f]|[^\W\d_][¤§©®°¸˘˝˛ˇ¨†‡‰][^\W\d_]", tekst):
+        raise blad
+    return tekst
+
+
 
 def tekst_docx(dane: bytes) -> str:
     doc = Document(io.BytesIO(dane))
@@ -119,7 +272,7 @@ def tekst_pliku(dane: bytes, nazwa: str) -> str:
     if nazwa.lower().endswith(".ods"):
         from .ods import tekst_ods
         return tekst_ods(dane)
-    return dane.decode("utf-8-sig", errors="replace")
+    return odczytaj_tekst(dane)
 
 
 # ---------------- zamiana ----------------
@@ -219,9 +372,7 @@ def zamien_docx(dane: bytes, regex, funkcja, zaznacz=False, czysc=False):
         for ts in _akapity(el):
             licz += _zamien_w_akapicie(ts, regex, funkcja, zaznacz)
             linie.append("".join(t.text or "" for t in ts))
-    bufor = io.BytesIO()
-    doc.save(bufor)
-    return bufor.getvalue(), licz, "\n".join(linie)
+    return _zapisz_docx(doc), licz, "\n".join(linie)
 
 
 def zamien_plik(dane: bytes, nazwa: str, regex, funkcja, zaznacz=False, czysc=False, tlo_komorki=False):
@@ -230,7 +381,7 @@ def zamien_plik(dane: bytes, nazwa: str, regex, funkcja, zaznacz=False, czysc=Fa
     if nazwa.lower().endswith(".ods"):
         from .ods import zamien_ods
         return zamien_ods(dane, regex, funkcja, zaznacz, czysc, tlo_komorki)
-    tekst = dane.decode("utf-8-sig", errors="replace")
+    tekst = odczytaj_tekst(dane)
     licz = 0
 
     def f(m):
@@ -245,16 +396,41 @@ def zamien_plik(dane: bytes, nazwa: str, regex, funkcja, zaznacz=False, czysc=Fa
     return nowy.encode("utf-8"), licz, nowy
 
 
+# atrybuty techniczne: nazwy czcionek i stylów Worda („Times New Roman”) to nie dane osobowe
+_BEZ_ATRYBUTOW = {"rFonts", "font", "lsdException", "latin", "ea", "cs", "sym", "pStyle", "rStyle", "tblStyle", "basedOn",
+                  "next", "link", "lang", "altName"}
+
+
+def _wartosci_atrybutow(xml: bytes) -> str:
+    try:
+        root = etree.fromstring(xml, etree.XMLParser(resolve_entities=False, huge_tree=True))
+    except etree.XMLSyntaxError:
+        return unescape(xml.decode("utf-8", errors="replace"))
+    wynik = []
+    for el in root.iter():
+        n = _nazwa(el)
+        if not n or n in _BEZ_ATRYBUTOW or (n in ("name", "style") and el.getparent() is not None and not any(
+                e.get(qn("w:customStyle")) for e in (el, el.getparent()))):
+            continue
+        for v in el.attrib.values():
+            wynik.append(v)
+            if "%" in v:
+                wynik.append(unquote(v))
+    return "\n".join(wynik)
+
+
 def wszystkie_teksty_docx(dane: bytes) -> str:
-    """Surowy tekst ze WSZYSTKICH części XML pliku (do kontroli szczelności)."""
-    import zipfile
+    """Tekst i wartości atrybutów ze WSZYSTKICH części XML pliku (do kontroli szczelności)."""
     wynik = []
     with zipfile.ZipFile(io.BytesIO(dane)) as z:
         for n in z.namelist():
             if "thumbnail" in n.lower():
                 wynik.append("MINIATURA_W_PLIKU")
             if n.endswith((".xml", ".rels")):
-                xml = z.read(n).decode("utf-8", errors="replace")
-                wynik.append(re.sub(r"<[^>]+>", " ", xml))
-                wynik.append(re.sub(r"<[^>]+>", "", xml))
+                surowe = z.read(n)
+                xml = surowe.decode("utf-8", errors="replace")
+                wynik.append(unescape(re.sub(r"<[^>]+>", " ", xml)))
+                wynik.append(unescape(re.sub(r"<[^>]+>", "", xml)))
+                if "/theme/" not in n:
+                    wynik.append(_wartosci_atrybutow(surowe))
     return "\n".join(wynik)

@@ -12,6 +12,8 @@ import copy
 import io
 import re
 import zipfile
+from html import unescape
+from urllib.parse import unquote
 
 from lxml import etree
 
@@ -42,6 +44,12 @@ ATR_ODWOLANIA = [_q(x) for x in (
     "table:base-cell-address", "table:condition", "table:expression", "table:cell-range-address",
 )] + [_q("xlink:href")]
 ATR_TEKST = [_q("office:string-value")]
+# formuła, która łączy się z siecią albo innym plikiem (z danymi w komórkach byłaby drogą wycieku)
+SIECIOWE = re.compile(r"WEBSERVICE|HYPERLINK|\bDDE\b|\bRTD\b|IMPORT(?:XML|DATA|HTML|RANGE|FEED)|[a-z][a-z0-9+.-]+://|"
+                      r"mailto:|file:|\\\\", re.I)
+ADRES_ZEWN = re.compile(r"[a-z][a-z0-9+.-]*:|/|\.\./|\\", re.I)
+NS_SVG = "{urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0}"
+NS_SKRYPT = "{urn:oasis:names:tc:opendocument:xmlns:script:1.0}"
 
 
 class _Slot:
@@ -234,7 +242,30 @@ def _wyczysc_tresc(root):
             _usun(x)
 
 
+def _wyczysc_adresy(root):
+    """Adresy linków i plików zewnętrznych, opisy obrazów."""
+    for tag in (NS_SVG + "title", NS_SVG + "desc", _q("table:cell-range-source"), _q("table:table-source")):
+        for x in list(root.iter(tag)):
+            _usun(x)
+    for x in root.iter(etree.Element):
+        href = x.get(_q("xlink:href"))
+        if href and not x.tag.startswith(NS_SKRYPT) and ADRES_ZEWN.match(href):
+            x.set(_q("xlink:href"), "#")
+        if x.tag == T_A:
+            for a in ("office:title", "office:name"):
+                x.attrib.pop(_q(a), None)
+
+
+def _usun_formuly_sieciowe(root):
+    """Zostaje ostatnia wartość komórki, znika sama formuła."""
+    for x in root.iter(etree.Element):
+        if SIECIOWE.search(x.get(_q("table:formula")) or ""):
+            del x.attrib[_q("table:formula")]
+
+
 def _wyczysc_meta(root):
+    for x in list(root.iter(_q("meta:template"))):
+        _usun(x)
     for tag in ("dc:creator", "meta:initial-creator", "dc:title", "dc:subject", "meta:keyword", "dc:description",
                 "meta:printed-by", "meta:user-defined", "dc:language"):
         for x in list(root.iter(_q(tag))):
@@ -271,6 +302,28 @@ def _zapisz(zrodlo_zip, czesci):
                 continue
             zo.writestr(n, czesci[n], compress_type=zipfile.ZIP_DEFLATED)
     return wyj.getvalue()
+
+
+def obiekty_ods(dane: bytes) -> list:
+    """Obrazy i osadzone obiekty (wykresy, pliki), których program nie czyta."""
+    _z, czesci = _wczytaj(dane)
+    wynik, obiekty = [], set()
+    for n in czesci:
+        gora = n.split("/", 1)[0]
+        if n.endswith("/") or n in ("mimetype", "layout-cache") or gora in (
+                "Thumbnails", "Configurations2", "ObjectReplacements", "META-INF"):
+            continue
+        if gora == "Pictures":
+            wynik.append("obraz: " + n.rsplit("/", 1)[-1])
+        elif gora.startswith("Object "):
+            if gora not in obiekty:
+                obiekty.add(gora)
+                wynik.append("wykres lub osadzony obiekt: " + gora)
+        elif not n.endswith((".xml", ".rdf")):
+            wynik.append("osadzony plik: " + n)
+    if b"binary-data" in czesci.get("content.xml", b""):
+        wynik.append("obraz wbudowany w arkusz")
+    return wynik
 
 
 def _akapity_pliku(czesci):
@@ -334,6 +387,7 @@ def zamien_ods(dane: bytes, regex, funkcja, zaznacz=False, czysc=False, tlo_komo
     if czysc:
         for root in drzewa.values():
             _wyczysc_tresc(root)
+            _wyczysc_adresy(root)
         if "meta.xml" in czesci:
             m = _parsuj(czesci["meta.xml"])
             _wyczysc_meta(m)
@@ -347,6 +401,10 @@ def zamien_ods(dane: bytes, regex, funkcja, zaznacz=False, czysc=False, tlo_komo
                         "Thumbnails/"):
                     mf.remove(fe)
             czesci["META-INF/manifest.xml"] = etree.tostring(mf, xml_declaration=True, encoding="UTF-8")
+
+    # też przy przywracaniu: formuła z odpowiedzi AI mogłaby wysłać dane z sąsiednich komórek
+    for root in drzewa.values():
+        _usun_formuly_sieciowe(root)
 
     def bez_nawiasow(m):
         w = funkcja(m)
@@ -397,7 +455,7 @@ def zamien_ods(dane: bytes, regex, funkcja, zaznacz=False, czysc=False, tlo_komo
             for el in root.iter():
                 for a in ATR_ODWOLANIA + ATR_TEKST:
                     v = el.get(a)
-                    if v:
+                    if v and (czysc or a != _q("xlink:href") and not SIECIOWE.search(v)):
                         nowa = regex.sub(lambda m: bez_nawiasow(m) or m.group(0), v)
                         if nowa != v:
                             el.set(a, nowa)
@@ -430,6 +488,7 @@ def wszystkie_teksty_ods(dane: bytes) -> str:
             if n.endswith((".xml", ".rdf")):
                 xml = z.read(n).decode("utf-8", errors="replace")
                 wynik.append(re.sub(r"[<>\"=]", " ", xml))
+                wynik.append(re.sub(r"[<>\"=]", " ", unquote(unescape(xml))))
                 wynik.append(re.sub(r"<[^>]+>", "", xml))
             elif n.startswith("Thumbnails/"):
                 wynik.append("MINIATURA_W_PLIKU")

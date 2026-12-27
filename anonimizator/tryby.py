@@ -74,6 +74,8 @@ class SilnikBezSejfu(Silnik):
                                  "danych nie da się przywrócić; plik zostaje w 3_Od_AI")
         rdzen, ext = os.path.splitext(r["nazwa"])
         cel = os.path.join(self.kat_gotowe, r["nazwa"])
+        if os.path.dirname(os.path.abspath(cel)) != os.path.abspath(self.kat_gotowe):
+            raise ValueError("Nazwa pliku wychodzi poza folder gotowych dokumentów.")
         n = 2
         while os.path.exists(cel):
             cel = os.path.join(self.kat_gotowe, f"{rdzen} ({n}){ext}")
@@ -113,7 +115,7 @@ class SilnikAnonimowy(SilnikBezSejfu):
         nowe_tokeny[tok] = {"typ": typ, "osoba": None, "wartosc": tekst, "klucz": klucz}
         return tok
 
-    def _miejsce_wyniku(self, a, nazwa, mapa, rx):
+    def _miejsce_wyniku(self, a):
         # nazwa neutralna: oryginalna mogłaby zawierać dane, których nie ma w treści
         kat = os.path.join(self.kat_ai, FOLDER_ANON)
         zajete = {os.path.splitext(x)[0] for x in os.listdir(kat)} if os.path.isdir(kat) else set()
@@ -122,9 +124,9 @@ class SilnikAnonimowy(SilnikBezSejfu):
             n += 1
         return FOLDER_ANON, f"dokument_{n:03d}"
 
-    def zatwierdz(self, a, pomin=False):
+    def zatwierdz(self, a, pomin=False, zgoda_obiekty=False):
         try:
-            return super().zatwierdz(a, pomin)
+            return super().zatwierdz(a, pomin, zgoda_obiekty)
         finally:
             self._zapomnij_mape()
             p = self.dane["pliki"][a.fid]

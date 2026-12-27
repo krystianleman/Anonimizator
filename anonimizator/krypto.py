@@ -8,7 +8,8 @@ Budowa (tzw. szyfrowanie kopertowe):
     * sloty pendrive – osobny losowy klucz 256 bitów na każdym pendrivie,
     * slot papierowy – losowy klucz zapisany jako kod do wydrukowania.
 - Zmiana hasła / reset z pendrive'a = tylko ponowne zaszyfrowanie klucza głównego,
-  dane nie są przeszyfrowywane. Zgubiony pendrive = usunięcie jego slotu.
+  dane nie są przeszyfrowywane. Zgubiony pendrive = usunięcie jego slotu, także w kopiach rejestru.
+  Klucz główny się nie zmienia: kto wcześniej skopiował stary plik rejestru i ma stary klucz, nadal go otworzy.
 """
 
 import base64
@@ -67,6 +68,7 @@ class Rejestr:
         self.naglowek = None
         self.dane = None
         self._klucz = None
+        self.kopie_nieodswiezone = []    # kopie, w których nie udało się unieważnić starych kluczy
 
     # ---------- pomocnicze ----------
     def _aad_slotu(self, slot_id):
@@ -104,15 +106,20 @@ class Rejestr:
         slot.update(self._zawin(klucz_z_hasla(haslo, sol, KDF), slot["id"]))
         self.naglowek["sloty"].append(slot)
 
-    def _wczytaj_plik(self):
-        with open(self.sciezka, "rb") as f:
+    @staticmethod
+    def _rozbierz(sciezka):
+        """(nagłówek, zaszyfrowane dane)"""
+        with open(sciezka, "rb") as f:
             surowe = f.read()
         if not surowe.startswith(MAGIC):
             raise ValueError("To nie jest plik rejestru Anonimizatora.")
         reszta = surowe[len(MAGIC):]
         dl = int.from_bytes(reszta[:4], "big")
-        self.naglowek = json.loads(reszta[4:4 + dl].decode("utf-8"))
-        return reszta[4 + dl:]
+        return json.loads(reszta[4:4 + dl].decode("utf-8")), reszta[4 + dl:]
+
+    def _wczytaj_plik(self):
+        self.naglowek, blob = self._rozbierz(self.sciezka)
+        return blob
 
     def _odszyfruj_dane(self, blob):
         nonce, ct = blob[:12], blob[12:]
@@ -126,6 +133,7 @@ class Rejestr:
             try:
                 self._klucz = self._odwin(klucz_z_hasla(haslo, _ub64(slot["sol"]), slot["kdf"]), slot)
                 self._odszyfruj_dane(blob)
+                self._odswiez_kopie()
                 return
             except InvalidTag:
                 pass
@@ -141,6 +149,7 @@ class Rejestr:
             try:
                 self._klucz = self._odwin(klucz, slot)
                 self._odszyfruj_dane(blob)
+                self._odswiez_kopie()
                 return slot
             except InvalidTag:
                 pass
@@ -158,15 +167,35 @@ class Rejestr:
         nonce = os.urandom(12)
         ct = AESGCM(self._klucz).encrypt(nonce, json.dumps(self.dane, ensure_ascii=False).encode("utf-8"),
                                          b"rejestr")
-        nag = json.dumps(self.naglowek).encode("utf-8")
-        tresc = MAGIC + len(nag).to_bytes(4, "big") + nag + nonce + ct
         self._kopia()
+        self._zapisz_plik(self.sciezka, nonce + ct)
+
+    def _zapisz_plik(self, cel, blob):
+        """Aktualny nagłówek (sloty) + zaszyfrowane dane, przez plik tymczasowy."""
+        nag = json.dumps(self.naglowek).encode("utf-8")
         tmp = self.sciezka + ".tmp"
         with open(tmp, "wb") as f:
-            f.write(tresc)
+            f.write(MAGIC + len(nag).to_bytes(4, "big") + nag + blob)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, self.sciezka)
+        os.replace(tmp, cel)
+
+    def _odswiez_kopie(self):
+        """Kopie rejestru ze slotem, którego już nie ma (usunięty klucz, stare hasło), dostają aktualne sloty.
+        Dane kopii zostają bez zmian. Kopii, której nie da się odszyfrować, nie ruszamy."""
+        self.kopie_nieodswiezone = []
+        kat = os.path.join(os.path.dirname(self.sciezka), "_kopie_rejestru")
+        aktualne = {s["id"] for s in self.naglowek["sloty"]}
+        for n in sorted(os.listdir(kat)) if os.path.isdir(kat) else ():
+            sc = os.path.join(kat, n)
+            try:
+                naglowek, blob = self._rozbierz(sc)
+                if naglowek["id"] != self.naglowek["id"] or {s["id"] for s in naglowek["sloty"]} <= aktualne:
+                    continue
+                AESGCM(self._klucz).decrypt(blob[:12], blob[12:], b"rejestr")
+                self._zapisz_plik(sc, blob)
+            except (OSError, ValueError, KeyError, TypeError, InvalidTag):
+                self.kopie_nieodswiezone.append(n)
 
     def _kopia(self):
         """Kopia poprzedniej wersji (też zaszyfrowana) – ochrona przed uszkodzeniem pliku."""
@@ -185,6 +214,7 @@ class Rejestr:
     def zmien_haslo(self, nowe):
         self._dodaj_slot_hasla(nowe)
         self.zapisz()
+        self._odswiez_kopie()
 
     def dodaj_klucz(self, typ, nazwa):
         """typ: 'pendrive' albo 'papier'. Zwraca (slot_id, klucz_32_bajty)."""
@@ -202,6 +232,7 @@ class Rejestr:
             raise ValueError("Nie można usunąć jedynego hasła.")
         self.naglowek["sloty"] = [s for s in sloty if s["id"] != slot_id]
         self.zapisz()
+        self._odswiez_kopie()
 
     def lista_kluczy(self):
         return [s for s in self.naglowek["sloty"] if s["typ"] != "haslo"]

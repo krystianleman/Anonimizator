@@ -40,6 +40,12 @@ def main():
     shutil.rmtree(ROB, ignore_errors=True)
     subprocess.run(["cmd", "/c", os.path.join(TU, "buduj.cmd"), os.path.join(ROB, "wyj"), os.path.join(ROB, "rob")], check=True)
     gotowy = os.path.join(ROB, "wyj", "Anonimizator")
+    # PyInstaller bywa, że dokłada biblioteki CUDA drugi raz obok .exe (ok. 0,5 GB); program ładuje je z folderu nvidia
+    wewn = os.path.join(gotowy, "_internal")
+    for n in os.listdir(os.path.join(wewn, "nvidia", "cu13", "bin", "x86_64")):
+        if os.path.isfile(os.path.join(wewn, n)):
+            os.remove(os.path.join(wewn, n))
+            print("usunięty dublet:", n)
     raport = os.path.join(ROB, "modele.txt")
     subprocess.run([os.path.join(gotowy, "Anonimizator.exe"), "--sprawdz-modele", raport], check=True, timeout=300)
     with open(raport, encoding="utf-8") as f:

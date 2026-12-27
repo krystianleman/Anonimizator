@@ -15,7 +15,14 @@ Na starcie wybiera się metodę:
   - *bez sejfu* – powiązania tylko w pamięci, do zamknięcia programu; gotowe dokumenty w `4_Gotowe`.
 
 Formaty: `.docx`, `.txt`, `.md`, `.ods`, a z zainstalowanym LibreOffice także `.xlsx` i `.doc`. Formatowanie zostaje, metadane
-i komentarze są usuwane. Zapomniane hasło: ekran blokady → „Zresetuj hasło” (po 24 h pracy komputera nowy, pusty sejf).
+i komentarze są usuwane, tak samo adresy linków i opisy obrazów. Zapomniane hasło: ekran blokady → „Zresetuj hasło” (po 24 h pracy komputera nowy, pusty sejf).
+
+Pliki dla AI mają neutralne nazwy (`dokument_001`), a powiązanie z oryginałem zostaje w programie.
+
+**Obrazów, wykresów i osadzonych plików program nie czyta.** Gdy są w dokumencie, pokazuje ich listę i bez potwierdzenia nie tworzy wersji dla AI.
+
+Unieważniony klucz i stare hasło przestają otwierać sejf i jego kopie na dysku. Klucz główny się nie zmienia, więc kto wcześniej
+skopiował stary plik rejestru i ma stary klucz, nadal może go otworzyć.
 
 ## Wymagania
 - Windows 10/11 x64, ok. 2 GB na dysku i ok. 2,3 GB wolnej pamięci RAM.
