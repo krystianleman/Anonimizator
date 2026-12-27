@@ -3,11 +3,12 @@
 Wynik: lista kandydatów na osoby (imię, nazwisko, rola, wzmianki) i lista identyfikatorów
 (PESEL, telefon, adres...). Nic tu nie jest zapisywane – to tylko analiza."""
 
+import datetime
 import re
 from dataclasses import dataclass, field
 
 from . import warstwy
-from .odmiana import (rozpoznaj_imie, czy_imie, forma_podstawowa_nazwiska, tytul)
+from .odmiana import (rozpoznaj_imie, czy_imie, forma_podstawowa_nazwiska, przypadek_pojedynczego, tytul)
 
 DUZA = "A-ZĄĆĘŁŃÓŚŹŻ"
 MALA = "a-ząćęłńóśźż"
@@ -23,6 +24,9 @@ class Identyfikator:
     klucz: str          # wartość znormalizowana (do porównań)
     osoba: int | None = None   # indeks w liście osób
     ukryj: bool = True
+    baza: str | None = None    # mianownik pojedynczego imienia lub nazwiska, gdy jest pewny
+    plec: str | None = None
+    przyp: str | None = None   # przypadek, w którym stoi w dokumencie
 
 
 @dataclass
@@ -34,6 +38,8 @@ class OsobaKand:
     glowna: bool = False
     wzmianki: list = field(default_factory=list)   # [(start, koniec, napis)]
     ukryj: bool = True
+    plec_pewna: bool = True     # False: płeć zgadnięta („dr Nowak”)
+    z_etykiety: bool = False    # wskazana w dokumencie („Pacjent: …”), nie wybrana po PESEL-u
 
     @property
     def nazwa(self):
@@ -136,7 +142,34 @@ BEZ_SASIEDZTWA = ("NR_DOK", "DATA", "MIEJSCE", "FIRMA", "DANE", "IMIE", "NAZWISK
 
 
 
+_MIESIACE = ("sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru")
+
+
+def data_klucz(tekst):
+    """Ta sama data w każdym zapisie: „07.02.2024”, „7 lutego 2024 r.” -> 2024-02-07; „luty 2024” -> 2024-02.
+    None = nie jest to pełna data ani miesiąc z rokiem."""
+    t = re.sub(r"\s*r\.?$", "", re.sub(r"\s+", " ", tekst.strip().lower()))
+    if m := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", t):
+        r, mies, d = map(int, m.groups())
+    elif m := re.fullmatch(r"(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4}|\d{2})", t):
+        d, mies, r = map(int, m.groups())
+        if r < 100:
+            r += 2000 if r <= datetime.date.today().year % 100 + 1 else 1900
+    elif (m := re.fullmatch(r"(?:(\d{1,2}) )?([^\W\d_]+) (\d{4})", t)) and m[2][:3] in _MIESIACE:
+        d, mies, r = int(m[1] or 0), _MIESIACE.index(m[2][:3]) + 1, int(m[3])
+        if not d:
+            return f"{r:04d}-{mies:02d}"
+    else:
+        return None
+    try:
+        return datetime.date(r, mies, d).isoformat()
+    except ValueError:
+        return None
+
+
 def _klucz(typ, tekst):
+    if typ in ("DATA", "DATA_UR") and data_klucz(tekst):
+        return data_klucz(tekst)
     if typ in ("PESEL", "TELEFON", "NIP", "KONTO"):
         k = re.sub(r"\D", "", tekst)
         if typ == "TELEFON" and len(k) == 11 and k.startswith("48"):
@@ -189,6 +222,11 @@ zaświadczenie orzeczenie mama mamy tata taty matka ojciec babcia dziadek rodzic
 uczeń uczennica wychowawca wychowawczyni pedagog psycholog nauczyciel nauczycielka trener kurator opiekun
 dziecko dzieci kolega koleżanka sąsiadka siostra brat ojczym macocha państwo rodzina pesel nip pwz dyrektor
 zgłoszenia zgłoszenie mówią mówi starsza starszy młodsza młodszy dowód
+bratu bratem brata siostry siostrze siostrę siostrą syn syna synowi synem córka córki córce córkę córką
+wnuk wnuka wnukowi wnukiem wnuczka wnuczki wnuczce wnuczkę wnuczką mąż męża mężowi mężem żona żony żonie żonę żoną
+ojca ojcu ojcem matce matkę matką mamie mamę mamą tacie tatę tatą babci babcię babcią dziadka dziadkowi dziadkiem
+wujek wujka ciocia cioci ciotka ciotki teść teścia teściowa teściowej zięć zięcia synowa synowej szwagier szwagra
+bratowa kuzyn kuzyna kuzynka kuzynki partner partnera partnerka partnerki narzeczony narzeczona
 pan pani panu pana panią panem dr lek mgr prof p med hab dent klasa klasy
 """.split()) | {s.lower() for s in STOP_SLOWA}
 
@@ -197,9 +235,23 @@ TYTUL_NA_POCZATKU = re.compile(r"(?:(?:pan|pana|panu|panem|pani|panią|państwo|
 INICJAL = re.compile(r"(?<![^\W\d_])[A-ZĄĆĘŁŃÓŚŹŻ]\.[ \t]*$|[A-ZĄĆĘŁŃÓŚŹŻ]\.")
 PATRON = re.compile(r"(?:\bim\.|\bimienia|\bśw\.)\s*$")
 
-TYTULY_LEKARZ = r"(?:lek\.\s*med\.|lek\.\s*dent\.|lek\.|dr\s+n\.\s*med\.|dr\s+hab\.|dr\.?|prof\.|mgr|pielęgniarka|położna|ratownik)"
+TYTULY_LEKARZ = r"(?<!\w)(?:lekarz(?:\s+\w+){0,2}\s*:|doktor(?:a|owi|em)?|lek\.\s*med\.|lek\.\s*dent\.|lek\.|dr\s+n\.\s*med\.|dr\s+hab\.|dr\.?|prof\.|mgr|pielęgniarka|położna|ratownik)"
 TYTULY_PAN = {"Pan": ("M", {"M", "W"}), "Pana": ("M", {"D", "B"}), "Panu": ("M", {"C", "Ms"}),
               "Panem": ("M", {"N"}), "Pani": ("K", {"M", "D", "C", "Ms", "W"}), "Panią": ("K", {"B", "N"})}
+
+def tytul_przed(przed):
+    """Tytuł stojący na końcu podanego tekstu: ("LEKARZ", None), ("OSOBA", (płeć, przypadki)) albo (None, None)."""
+    przed = przed[-40:]
+    if re.search(TYTULY_LEKARZ + r"\s*$", przed, re.I):
+        return "LEKARZ", None
+    m = re.search(r"(?<!\w)(Pan|Pana|Panu|Panem|Pani|Panią)\s+$", przed, re.I)
+    if m:
+        return "OSOBA", TYTULY_PAN[m.group(1).capitalize()]
+    return None, None
+
+
+POCZATEK_ZDANIA = re.compile(r"(?:^|[\n.!?:;•\-–])[ \t\"„(]*$")
+
 
 ETYKIETY = re.compile(
     r"(?i:pacjent(?:ka)?|chor[ya]|imię\s+i\s+nazwisko|imie\s+i\s+nazwisko|nazwisko\s+i\s+imię|"
@@ -224,21 +276,31 @@ def znajdz_osoby(tekst, identyfikatory, z_modeli=()):
         return all(e <= a or s >= b for a, b in zajete)
 
     slowa = [(m.start(), m.end(), m.group()) for m in SLOWO.finditer(tekst)]
-    kand = []   # (start, koniec, imie, nazwisko, plec, rola, glowna, przypadki)
+    kand = []   # (start, koniec, imie, nazwisko, plec, rola, glowna)
     uzyte = set()
+    niepewna_plec = set()   # początki wzmianek, przy których płeć jest zgadnięta
+    inicjaly = {}           # początek wzmianki -> inicjał imienia
+    pojedyncze = []         # samo imię, zdrobnienie albo samo nazwisko
 
     def odstep(i, j):  # czy między słowami tylko spacje/tabulatory
         return re.fullmatch(r"[ \t]+", tekst[slowa[i][1]:slowa[j][0]]) is not None
 
-    def tytul_przed(i):
-        przed = tekst[max(0, slowa[i][0] - 25):slowa[i][0]]
-        m = re.search(TYTULY_LEKARZ + r"\s*$", przed, re.I)
-        if m:
-            return "LEKARZ", None
-        m = re.search(r"(Pan|Pana|Panu|Panem|Pani|Panią)\s+$", przed)
-        if m:
-            return "OSOBA", TYTULY_PAN[m.group(1)]
-        return None, None
+    def tytul_slowa(i):
+        return tytul_przed(tekst[max(0, slowa[i][0] - 40):slowa[i][0]])
+
+    def zwykle_slowo(i):
+        """Słowo przed imieniem to początek zdania („Zalecono Annie Nowak”, „Brat Piotr”), a nie nazwisko."""
+        s, e, w = slowa[i]
+        if w.lower() in NIE_DANE:
+            return True
+        if w.isupper() or not POCZATEK_ZDANIA.search(tekst[max(0, s - 6):s]):
+            return False
+        dalej = tekst[slowa[i + 1][1]:]
+        if i + 2 < n and re.fullmatch(" +", tekst[slowa[i + 1][1]:slowa[i + 2][0]]) \
+                and _poprawny_wyraz(slowa[i + 2][2]) and not czy_imie(slowa[i + 2][2]):
+            return True
+        # zdanie toczy się dalej: nazwisko tylko wtedy, gdy potwierdza je model
+        return re.match(r" +[" + MALA + r"]", dalej) is not None and not any(a < e and b > s for a, b in z_modeli)
 
     # 1) etykiety (Pacjent: Jan Kowalski) – nawet gdy imienia nie ma w słowniku
     for m in ETYKIETY.finditer(tekst):
@@ -278,7 +340,7 @@ def znajdz_osoby(tekst, identyfikatory, z_modeli=()):
                     and not czy_imie(slowa[j][2]):
                 imie, plec, przyp = ri
                 nazw = forma_podstawowa_nazwiska(slowa[j][2], plec, przyp)
-                rola, _ = tytul_przed(i)
+                rola, _ = tytul_slowa(i)
                 if wolne(s_i, slowa[j][1]):
                     kand.append((s_i, slowa[j][1], imie, nazw, plec, rola or "OSOBA", False))
                     uzyte.update(range(i, j + 1))
@@ -286,10 +348,15 @@ def znajdz_osoby(tekst, identyfikatory, z_modeli=()):
         # nazwisko + imię (KOWALSKI JAN, Kowalski Jan)
         if _poprawny_wyraz(w_i) and not czy_imie(w_i) and i + 1 < n and i + 1 not in uzyte and odstep(i, i + 1):
             rj = rozpoznaj_imie(slowa[i + 1][2])
+            if rj and zwykle_slowo(i):
+                # imię bez nazwiska za nim ukrywamy osobno; z nazwiskiem weźmie je następny obrót pętli
+                if not (i + 2 < n and odstep(i + 1, i + 2) and _poprawny_wyraz(slowa[i + 2][2])):
+                    pojedyncze.append(slowa[i + 1][:2])
+                continue
             if rj and (w_i.isupper() == slowa[i + 1][2].isupper()):
                 imie, plec, przyp = rj
                 nazw = forma_podstawowa_nazwiska(w_i, plec, przyp)
-                rola, _ = tytul_przed(i)
+                rola, _ = tytul_slowa(i)
                 if wolne(s_i, slowa[i + 1][1]):
                     kand.append((s_i, slowa[i + 1][1], imie, nazw, plec, rola or "OSOBA", False))
                     uzyte.update({i, i + 1})
@@ -300,15 +367,17 @@ def znajdz_osoby(tekst, identyfikatory, z_modeli=()):
         if i in uzyte:
             continue
         s_i, e_i, w_i = slowa[i]
-        if not _poprawny_wyraz(w_i) or czy_imie(w_i):
+        if not _poprawny_wyraz(w_i) or czy_imie(w_i) or w_i.lower() in NIE_DANE:
             continue
-        rola, pan = tytul_przed(i)
+        rola, pan = tytul_slowa(i)
         if not rola:
             continue
         plec, przyp = pan if pan else ("M", None)
         if rola == "LEKARZ" and tytul(w_i).endswith(("ska", "cka", "dzka")):
             plec = "K"
         nazw = forma_podstawowa_nazwiska(w_i, plec, przyp)
+        if not pan:
+            niepewna_plec.add(s_i)
         if wolne(s_i, e_i):
             kand.append((s_i, e_i, None, nazw, plec, rola, False))
             uzyte.add(i)
@@ -317,7 +386,6 @@ def znajdz_osoby(tekst, identyfikatory, z_modeli=()):
     kand = [k for k in kand if not PATRON.search(tekst[max(0, k[0] - 12):k[0]])]
 
     # 4) osoby z modeli, których reguły nie znalazły
-    pojedyncze = []
     for s, e in z_modeli:
         m = TYTUL_NA_POCZATKU.match(tekst, s, e)
         if m:
@@ -330,8 +398,11 @@ def znajdz_osoby(tekst, identyfikatory, z_modeli=()):
         wyr = [w for w in WYRAZ.finditer(tekst, s, e)
                if w.group().lower() not in NIE_DANE or INICJAL.search(tekst[s:w.start()])
                or INICJAL.match(tekst, w.start(), e)]
+        if any(w.group()[0].isupper() for w in wyr):     # „wnuk Tomasz”: słowo małą literą nie jest nazwiskiem
+            wyr = [w for w in wyr if w.group()[0].isupper()]
         if not wyr:
             continue
+        s, e = wyr[0].start(), wyr[-1].end()
         if len(wyr) == 1:
             pojedyncze.append(wyr[0].span())
             continue
@@ -344,32 +415,53 @@ def znajdz_osoby(tekst, identyfikatory, z_modeli=()):
             imie = tytul(wyr[0].group()) if len(wyr[0].group()) > 1 else None   # inicjał
             reszta = wyr[1:]
             plec, przyp = ("K" if wyr[-1].group().lower().endswith(("a", "ej", "ą")) else "M"), None
+            niepewna_plec.add(s)
+            if imie is None:
+                inicjaly[s] = wyr[0].group().upper()
         nazw = forma_podstawowa_nazwiska(reszta[-1].group(), plec, przyp)
         rola = "LEKARZ" if re.search(TYTULY_LEKARZ + r"\s*$", tekst[max(0, s - 25):s], re.I) else "OSOBA"
         kand.append((s, e, imie, nazw, plec, rola, False))
 
     # scalanie kandydatów w osoby (ta sama osoba wspomniana wiele razy)
+    # najpierw wzmianki z imieniem, potem samo nazwisko: wtedy wiadomo, ile osób może je nosić
     osoby: list[OsobaKand] = []
-    for s, e, imie, nazw, plec, rola, glowna in sorted(kand):
-        cel = None
-        for o in osoby:
-            if o.nazwisko and nazw and o.nazwisko.lower() == nazw.lower() and \
-                    (imie is None or o.imie is None or o.imie == imie):
-                cel = o
-                break
-        if cel is None:
-            cel = OsobaKand(imie, nazw, plec, rola, glowna)
+    for s, e, imie, nazw, plec, rola, glowna in sorted(kand, key=lambda k: (k[2] is None, k[0])):
+        rodzina = [o for o in osoby if o.nazwisko and nazw and o.nazwisko.lower() == nazw.lower()]
+        if imie:
+            pasuja = [o for o in rodzina if o.imie == imie][:1]
+        else:
+            pasuja = _nosiciele(rodzina, rola, plec if s not in niepewna_plec else None, inicjaly.get(s))
+        if len(pasuja) > 1:     # nie wiadomo, o kogo chodzi: rozstrzygnie zamiana albo użytkownik
+            identyfikatory.append(Identyfikator("NAZWISKO", s, e, tekst[s:e], nazw.lower()))
+            continue
+        if not pasuja:
+            cel = OsobaKand(imie, nazw, plec, rola, glowna, plec_pewna=s not in niepewna_plec, z_etykiety=glowna)
             osoby.append(cel)
         else:
-            if imie and not cel.imie:
-                cel.imie, cel.plec = imie, plec
+            cel = pasuja[0]
             if glowna:
-                cel.glowna, cel.rola = True, "PACJENT"
+                cel.glowna, cel.rola, cel.z_etykiety = True, "PACJENT", True
             elif rola == "LEKARZ" and cel.rola == "OSOBA":
                 cel.rola = "LEKARZ"
         cel.wzmianki.append((s, e, tekst[s:e]))
+    osoby.sort(key=lambda o: min(o.wzmianki)[0])
     _pojedyncze(tekst, pojedyncze, osoby, identyfikatory)
     return osoby
+
+
+def _nosiciele(rodzina, rola, plec, inicjal=None):
+    """Które osoby o tym nazwisku pasują do wzmianki bez imienia („dr Nowak”, „Pani Nowak”, „A. Nowak”)."""
+    lekarze = [o for o in rodzina if o.rola == "LEKARZ"]
+    inni = [o for o in rodzina if o.rola != "LEKARZ"]
+    if rola == "LEKARZ":
+        wynik = lekarze         # lekarz o nazwisku pacjenta to inna osoba
+    else:
+        wynik = inni or lekarze
+    if plec:
+        wynik = [o for o in wynik if o.plec == plec or not o.plec_pewna]
+    if inicjal:
+        wynik = [o for o in wynik if not o.imie or o.imie.upper().startswith(inicjal)]
+    return wynik
 
 
 def _pojedyncze(tekst, spany, osoby, identyfikatory):
@@ -378,9 +470,10 @@ def _pojedyncze(tekst, spany, osoby, identyfikatory):
         traf = [k for k, o in enumerate(osoby) if warunek(o)]
         return traf[0] if len(traf) == 1 else None
 
-    for s, e in spany:
+    for s, e in sorted(set(spany)):
         w = tekst[s:e]
-        if any(s < b and e > a for o in osoby for a, b, _ in o.wzmianki):
+        if any(s < b and e > a for o in osoby for a, b, _ in o.wzmianki) \
+                or any(s < i.koniec and e > i.start for i in identyfikatory):
             continue
         ri = rozpoznaj_imie(w)
         if ri:
@@ -402,7 +495,35 @@ def _pojedyncze(tekst, spany, osoby, identyfikatory):
             else:
                 k = jedyna(lambda o: o.nazwisko and len(w) > 4 and o.nazwisko[:5].lower() == w[:5].lower())
                 typ = "NAZWISKO"
-        identyfikatory.append(Identyfikator(typ, s, e, w, w.lower(), k))
+        ident = Identyfikator(typ, s, e, w, w.lower(), k)
+        if ri:
+            ident.baza, ident.plec, ident.klucz = ri[0], ri[1], ri[0].lower()
+            ident.przyp = przypadek_pojedynczego(w, ri[0], ri[1])
+        identyfikatory.append(ident)
+
+
+def _polacz_odmiany(identyfikatory):
+    """„Zosia” i „Zosi” to jedno dziecko: formy spoza słownika imion łączymy, gdy mianownik jest w dokumencie."""
+    poj = [i for i in identyfikatory if i.typ in ("IMIE", "NAZWISKO") and not i.baza and WYRAZ.fullmatch(i.tekst)]
+    wyrazy = sorted({tytul(i.tekst) for i in poj})
+
+    def przyp(w, baza):
+        if w.endswith("a") and not baza.endswith("a"):
+            return None         # „Julka” przy „Julek”: może to dopełniacz, może siostra – nie łączymy
+        return przypadek_pojedynczego(w, baza, "K" if baza.endswith("a") else "M")
+
+    grupy = {b: [w for w in wyrazy if w != b and przyp(w, b)] for b in wyrazy}
+    odmienione = set()
+    for b in sorted(wyrazy, key=lambda b: (-len(grupy[b]), b)):
+        if b in odmienione or not grupy[b]:
+            continue
+        nalezace = {b, *(w for w in grupy[b] if w not in odmienione)}
+        odmienione |= nalezace
+        razem = [i for i in poj if tytul(i.tekst) in nalezace]
+        wzor = next((i for i in razem if i.osoba is not None), razem[0])
+        for i in razem:
+            i.typ, i.osoba, i.klucz = wzor.typ, wzor.osoba, b.lower()
+            i.baza, i.plec, i.przyp = b, "K" if b.endswith("a") else "M", przyp(tytul(i.tekst), b)
 
 
 def przypisz_identyfikatory(osoby, identyfikatory):
@@ -526,6 +647,7 @@ def analizuj_tekst(tekst):
             ids.append(Identyfikator("NAZWISKO", a, b, tekst[a:b], tekst[a:b].lower()))
             zajete.append((a, b))
     ids.sort(key=lambda t: t.start)
+    _polacz_odmiany(ids)
     przypisz_identyfikatory(osoby, ids)
     wybierz_glowna(osoby, ids)
     przypisz_identyfikatory(osoby, ids)   # ponownie: PESEL bez sąsiada -> nowy pacjent główny

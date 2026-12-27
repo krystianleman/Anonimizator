@@ -9,12 +9,14 @@ import secrets
 import shutil
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import date
 
 from . import dokumenty as D, tymczasowe
 from .krypto import Rejestr
-from .odmiana import wszystkie_formy_osoby, formy_imienia, odmien_osobe
-from .wykrywanie import analizuj_tekst, pesel_ok, OsobaKand, Identyfikator
+from .odmiana import (wszystkie_formy_osoby, formy_imienia, formy_z_przypadkiem, odmien_osobe, odmien_pojedyncze, PRZYPADKI,
+                      przypadek_pojedynczego)
+from .wykrywanie import analizuj_tekst, data_klucz, pesel_ok, tytul_przed, OsobaKand, Identyfikator
 
 FOLDER_SEJF = "1_Sejf (zaszyfrowane)"
 FOLDER_AI = "2_Dla_AI (bezpieczne)"
@@ -24,7 +26,8 @@ BEZ_PACJENTA = "_BEZ_PACJENTA"
 
 TYPY_TOKENOW = ("PACJENT|OSOBA|LEKARZ|PESEL|TELEFON|EMAIL|ADRES|DATA_UR|DATA|DOWOD|NIP|KONTO|NR_DOK|"
                 "MIEJSCE|FIRMA|IMIE|NAZWISKO|DANE")
-RX_TOKEN = re.compile(r"\[?\b((?:" + TYPY_TOKENOW + r")_N?\d{4,5}(?:_\d+)?)\b(?::(Ms|M|D|C|B|N|W))?\]?", re.I)
+RX_TOKEN = re.compile(r"\[?\b((?:" + TYPY_TOKENOW + r")_N?\d{4,5}(?:_\d+)?)\b(?:[+-]\d+[dm]\b)?"
+                      r"(?::(Ms|M|D|C|B|N|W|\d{1,2})(?!\w))?\]?", re.I)
 
 ZDANIE_DLA_AI = (
     "W dokumentach dane osobowe zastąpiono znacznikami w nawiasach kwadratowych, np. [PACJENT_4821], "
@@ -33,8 +36,58 @@ ZDANIE_DLA_AI = (
     "nie zgaduj prawdziwych danych i nie twórz nowych znaczników. "
     "Gdy w zdaniu trzeba odmienić imię i nazwisko, dopisz po dwukropku przypadek wewnątrz nawiasu: "
     "[PACJENT_4821:D] (dopełniacz: kogo?), :C (komu?), :B (kogo, biernik), :N (z kim?), :Ms (o kim?), :W (wołacz); "
-    "bez dopisku znacznik oznacza mianownik."
+    "bez dopisku znacznik oznacza mianownik. "
+    "Dopisek po dwukropku (litera lub cyfra) to tylko forma zapisu: [DATA_N0007+2d] i [DATA_N0007+2d:2] to ta sama data. "
+    "Liczba w dacie to odstęp od dnia zerowego pacjenta: +2d = 2 dni później, -30d = 30 dni wcześniej, +3m = 3 miesiące później; "
+    "korzystaj z niej do ustalania kolejności i długości okresów. "
+    "[NAZWISKO_...] oznacza, że z dokumentu nie wynika, o którą osobę o tym nazwisku chodzi."
 )
+
+
+def data_z_pesel(p):
+    if not pesel_ok(p):
+        return None
+    wiek, mies = divmod(int(p[2:4]), 20)
+    try:
+        return date([1900, 2000, 2100, 2200, 1800][wiek] + int(p[:2]), mies, int(p[4:6])).isoformat()
+    except ValueError:
+        return None
+
+
+@dataclass
+class Nosiciel:
+    plec: str | None
+    rola: str
+    znacznik: str
+
+
+class Mapa(dict):
+    """napis -> znacznik; o nazwisku wspólnym dla kilku osób decyduje tytuł stojący przed nim w tekście."""
+
+    def __init__(self):
+        super().__init__()
+        self.wieloznaczne = {}          # napis -> [Nosiciel]
+        self.neutralne = {}
+        self.nieustalone = Counter()
+
+    def rozstrzygnij(self, m):
+        przed = m.string[max(0, m.start() - 60):m.start()].rsplit("\n", 1)[-1]
+        kto = self.wieloznaczne[m.group(0)]
+        rola, pan = tytul_przed(przed)
+        if rola == "LEKARZ":
+            kto = [x for x in kto if x.rola == "LEKARZ"]
+        elif pan:
+            kto = [x for x in kto if x.plec in (pan[0], None)]
+            kto = [x for x in kto if x.rola != "LEKARZ"] or kto
+        elif re.search(r"(?<!\w)(?:pacjent|chor[yae])\w*\s+$", przed, re.I):
+            kto = [x for x in kto if x.rola == "PACJENT"]
+        return kto[0].znacznik if len(kto) == 1 else None
+
+    def zamien(self, m):
+        s = m.group(0)
+        if s in self.wieloznaczne:
+            return self.rozstrzygnij(m) or self.neutralne[s]
+        return self[s]
 
 
 def sha256(dane):
@@ -69,9 +122,12 @@ class Analiza:
     reczne: list = field(default_factory=list)     # [(tekst, pid|None)]
     pacjent: str | None = None           # pid pacjenta dokumentu (folder)
     uwagi: list = field(default_factory=list)
+    pytania: list = field(default_factory=list)    # indeksy pacjentów dopasowanych tylko po imieniu i nazwisku
 
 
 class Silnik:
+    anonimowy = False
+
     def __init__(self, folder):
         self.folder = folder
         self.kat_sejf = os.path.join(folder, FOLDER_SEJF)
@@ -222,30 +278,89 @@ class Silnik:
              if o["rola"] == "PACJENT"]
         return sorted(w, key=lambda x: (self.dane["osoby"][x[0]].get("nazwisko") or "", x[1]))
 
-    def _dopasuj(self, o: OsobaKand, pesel, analiza):
+    def _data_ur(self, pid):
+        """Data urodzenia osoby z rejestru (zapisana, z numeru PESEL albo ze znacznika starszej wersji)."""
+        r = self.dane["osoby"][pid]
+        if r.get("ur") or r.get("pesel"):
+            return r.get("ur") or data_z_pesel(r["pesel"])
+        return next((data_klucz(t["wartosc"]) for t in self.dane["tokeny"].values()
+                     if t["typ"] == "DATA_UR" and t["osoba"] == pid), None)
+
+    @staticmethod
+    def _nazwiska(r):
+        return [x for x in (r.get("nazwisko"), *r.get("poprzednie", [])) if x]
+
+    def _dopasuj(self, o: OsobaKand, pesel, ur, analiza, k):
+        """(pid osoby z rejestru albo None, czy PESEL na pewno należy do kogoś innego)."""
         osoby = self.dane["osoby"]
-        if pesel:
-            for pid, r in osoby.items():
-                if r.get("pesel") == pesel:
-                    return pid
+        imie, nazwisko = (o.imie or "").lower(), (o.nazwisko or "").lower()
+        obcy_pesel = False
+        for pid, r in osoby.items() if pesel else ():
+            if r.get("pesel") != pesel:
+                continue
+            to_imie = not imie or not r.get("imie") or r["imie"].lower() == imie
+            to_nazwisko = nazwisko in [x.lower() for x in self._nazwiska(r)] or self._ta_sama_forma(o, r)
+            if to_nazwisko and (to_imie or o.z_etykiety):
+                return pid, False
+            if to_imie:
+                analiza.uwagi.append(f"{o.nazwa}: ten PESEL ma w rejestrze nazwisko {r.get('nazwisko')} – "
+                                     "przyjęto zmianę nazwiska, sprawdź.")
+                return pid, False
+            analiza.uwagi.append(f"{o.nazwa}: PESEL obok tej osoby należy w rejestrze do kogoś innego – sprawdź.")
+            obcy_pesel = True
         kand = []
         for pid, r in osoby.items():
-            if not o.nazwisko or (r.get("nazwisko") or "").lower() != o.nazwisko.lower():
+            if not nazwisko or nazwisko not in [x.lower() for x in self._nazwiska(r)]:
                 continue
-            if o.imie and r.get("imie") and r["imie"].lower() != o.imie.lower():
-                continue
-            if not o.imie and o.rola != "LEKARZ" and r["rola"] != "LEKARZ":
-                continue  # samo nazwisko bez imienia łączymy tylko z lekarzem
+            lekarze = o.rola == "LEKARZ", r["rola"] == "LEKARZ"
+            if imie and r.get("imie"):
+                if r["imie"].lower() != imie:
+                    continue
+            elif not all(lekarze):
+                continue  # samo nazwisko bez imienia łączymy tylko lekarza z lekarzem
+            if lekarze[0] != lekarze[1] and "PACJENT" in (o.rola, r["rola"]):
+                continue  # lekarz o imieniu i nazwisku pacjenta
             if pesel and r.get("pesel") and r["pesel"] != pesel:
                 continue
-            kand.append(pid)
+            jego_ur = self._data_ur(pid)
+            if ur and jego_ur and ur != jego_ur:
+                continue
+            kand.append((pid, bool(ur and jego_ur)))
+        pewni = [pid for pid, pewny in kand if pewny]
+        if len(pewni) == 1:
+            return pewni[0], obcy_pesel
         if len(kand) == 1:
-            if not pesel and o.rola == "PACJENT":
-                analiza.uwagi.append(f"{o.nazwa}: dopasowano do istniejącego pacjenta bez PESEL-u – sprawdź.")
-            return kand[0]
+            pid = kand[0][0]
+            if o.rola == "PACJENT" and self.dane["pliki"][analiza.fid].get("osoba") != pid:
+                analiza.pytania.append(k)
+            return pid, obcy_pesel
         if len(kand) > 1:
             analiza.uwagi.append(f"{o.nazwa}: w rejestrze jest {len(kand)} osób o tym nazwisku – wybierz właściwą.")
-        return None
+        return None, obcy_pesel
+
+    @staticmethod
+    def _ta_sama_forma(o, r):
+        """Różnica nazwisk to tylko źle odgadnięty mianownik („Zająca” i „Zając”)."""
+        if not o.nazwisko or not r.get("nazwisko"):
+            return True
+        return r["nazwisko"] in formy_z_przypadkiem(None, o.nazwisko, o.plec) \
+            or o.nazwisko in formy_z_przypadkiem(None, r["nazwisko"], r.get("plec") or o.plec)
+
+    def _nowa_osoba(self, a, k, pesel):
+        o = a.osoby[k]
+        pid = self._nowy_pid(a.nowe)
+        rola = o.rola if o.rola in ("PACJENT", "LEKARZ") else "OSOBA"
+        a.nowe[pid] = {"rola": rola, "imie": o.imie, "nazwisko": o.nazwisko, "plec": o.plec,
+                       "pesel": pesel, "formy": [], "token": f"[{rola}_{pid}]"}
+        return pid
+
+    def rozdziel(self, a: Analiza, k):
+        """Użytkownik wskazał, że osoba k to ktoś inny niż imiennik z rejestru."""
+        stary = a.pid_osob[k]
+        pesel = next((i.klucz for i in a.ids if i.typ == "PESEL" and i.osoba == k), None)
+        a.pid_osob[k] = self._nowa_osoba(a, k, pesel if self.osoba(stary, a).get("pesel") != pesel else None)
+        if a.pacjent == stary:
+            a.pacjent = a.pid_osob[k]
 
     def analizuj(self, fid) -> Analiza:
         p = self.dane["pliki"][fid]
@@ -254,18 +369,24 @@ class Silnik:
         osoby, ids = analizuj_tekst(tekst)
         a = Analiza(fid, p["nazwa"], tekst, osoby, ids, [])
         for k, o in enumerate(osoby):
+            pesele = sorted({i.klucz for i in ids if i.typ == "PESEL" and i.osoba == k})
             pesel = next((i.klucz for i in ids if i.typ == "PESEL" and i.osoba == k), None)
-            pid = self._dopasuj(o, pesel, a)
+            if len(pesele) > 1:
+                a.uwagi.append(f"{o.nazwa}: {len(pesele)} różne numery PESEL przy jednej osobie – może to dwie osoby, sprawdź.")
+            ur = next((data_klucz(i.tekst) for i in ids if i.typ == "DATA_UR" and i.osoba == k), None) \
+                or (data_z_pesel(pesel) if pesel else None)
+            pid, obcy_pesel = self._dopasuj(o, pesel, ur, a, k)
             if pid is None:
-                pid = self._nowy_pid(a.nowe)
-                rola = o.rola if o.rola in ("PACJENT", "LEKARZ") else "OSOBA"
-                a.nowe[pid] = {"rola": rola, "imie": o.imie, "nazwisko": o.nazwisko, "plec": o.plec,
-                               "pesel": pesel, "formy": [], "token": f"[{rola}_{pid}]"}
+                pid = self._nowa_osoba(a, k, None if obcy_pesel else pesel)
             a.pid_osob.append(pid)
             if o.glowna and a.pacjent is None:
                 a.pacjent = pid
         if a.pacjent is None and p.get("osoba"):
             a.pacjent = p["osoba"]
+        licznik = self.dane["licznik_n"]
+        for f, ile in self.mapa_zamian(a)[0].nieustalone.items():
+            a.uwagi.append(f"„{f}” ({ile}×): nie wiadomo, o którą osobę chodzi – dostaje osobny znacznik.")
+        self.dane["licznik_n"] = licznik
         return a
 
     def ustaw_pacjenta(self, a: Analiza, pid_istniejacy):
@@ -280,10 +401,11 @@ class Silnik:
     def _token_osoby(self, pid, a):
         return self.osoba(pid, a)["token"]
 
-    def _token_id(self, typ, klucz, tekst, pid, nowe_tokeny):
-        for wsp in (self.dane["tokeny"], nowe_tokeny):
+    def _token_id(self, typ, klucz, tekst, pid, nowe_tokeny, zakres=None):
+        for wsp in (nowe_tokeny, self.dane["tokeny"]):
             for tok, t in wsp.items():
-                if t["typ"] == typ and t["klucz"] == klucz:
+                if t["typ"] == typ and t.get("zakres") == zakres and (
+                        t["klucz"] == klucz or typ == "DATA_UR" and data_klucz(t["klucz"]) == klucz):
                     return tok
         if pid:
             baza = f"{typ}_{pid}"
@@ -295,34 +417,118 @@ class Silnik:
             n += 1
             tok = f"[{baza}_{n}]"
         nowe_tokeny[tok] = {"typ": typ, "osoba": pid, "wartosc": tekst, "klucz": klucz}
+        if zakres:
+            nowe_tokeny[tok]["zakres"] = zakres
         return tok
 
+    def _znacznik(self, i, pid, nowe_tokeny, zakres=None, odstep=""):
+        """Znacznik identyfikatora z odstępem dni i dopiskiem zapisu: [DATA_N0007+2d:2], [IMIE_N0003:D].
+        Dopisek pamięta dokładny zapis z dokumentu, więc wszystkie zapisy mają jeden znacznik i wracają dosłownie."""
+        tok = self._token_id(i.typ, i.klucz, i.baza or i.tekst, pid, nowe_tokeny, zakres)
+        if self.anonimowy:
+            return tok
+        t = nowe_tokeny.get(tok) or self.dane["tokeny"][tok]
+        if i.baza and not t.get("baza"):
+            t = nowe_tokeny[tok] = {**t, "baza": i.baza, "plec": i.plec}
+        dopisek = ""
+        if i.tekst != t["wartosc"]:
+            war = t.get("warianty", {})
+            dopisek = next((k for k, v in war.items() if v == i.tekst), None)
+            if dopisek is None:
+                dopisek, n = i.przyp if i.przyp != "M" else None, 2
+                if not dopisek or dopisek in war:
+                    while str(n) in war:
+                        n += 1
+                    dopisek = str(n)
+                nowe_tokeny[tok] = {**t, "warianty": {**war, dopisek: i.tekst}}
+        return tok[:-1] + odstep + (":" + dopisek if dopisek else "") + "]"
+
+    def _dzien0(self, a):
+        """Data, od której liczone są odstępy: stała dla pacjenta (najwcześniejsza z jego pierwszego dokumentu)."""
+        r = self.osoba(a.pacjent, a) if a.pacjent else None
+        if r and r.get("dzien0"):
+            return r["dzien0"]
+        ur = {i.klucz for i in a.ids if i.typ == "DATA_UR"}
+        daty = [i.klucz for i in a.ids if i.typ == "DATA" and i.ukryj and i.klucz not in ur and data_klucz(i.tekst)]
+        pelne = [d for d in daty if len(d) == 10]
+        return min(pelne) if pelne else min(daty) + "-01" if daty else None
+
+    @staticmethod
+    def _odstep(klucz, dzien0):
+        if len(klucz) == 7:     # sam miesiąc z rokiem
+            r, m = map(int, klucz.split("-"))
+            r0, m0 = map(int, dzien0.split("-")[:2])
+            return f"{(r - r0) * 12 + m - m0:+d}m"
+        return f"{(date.fromisoformat(klucz) - date.fromisoformat(dzien0)).days:+d}d"
+
+    def _formy(self, o, r, pacjent, jedyne_imie):
+        """{napis w dokumencie: przypadek albo None} dla jednej osoby."""
+        plec = r.get("plec") or o.plec
+        formy = formy_z_przypadkiem(o.imie, o.nazwisko, o.plec)
+        for nazwisko in [r.get("nazwisko"), *r.get("poprzednie", [])]:
+            for f, p in formy_z_przypadkiem(r.get("imie"), nazwisko, plec).items():
+                formy.setdefault(f, p)
+        if pacjent and o.imie and jedyne_imie:
+            for f in formy_imienia(o.imie, o.plec):
+                formy.setdefault(f, przypadek_pojedynczego(f, o.imie, o.plec))
+        for f in [w[2] for w in o.wzmianki] + r.get("formy", []):
+            formy.setdefault(f, przypadek_pojedynczego(f, o.imie, o.plec) if o.imie else None)
+        return formy
+
     def mapa_zamian(self, a: Analiza):
-        """Zwraca (mapa napis->znacznik, nowe_tokeny). Nic nie zapisuje (licznik N może urosnąć)."""
-        mapa, nowe_tokeny = {}, {}
+        """Zwraca (Mapa napis->znacznik, nowe_tokeny). Nic nie zapisuje (licznik N może urosnąć)."""
+        mapa, nowe_tokeny = Mapa(), {}
         imiona_w_dok = Counter(o.imie for o in a.osoby if o.imie)
+        nosiciele = {}      # napis -> {pid: Nosiciel}
         for k, o in enumerate(a.osoby):
             if not o.ukryj:
                 continue
             pid = a.pid_osob[k]
             r = self.osoba(pid, a)
-            tok = r["token"]
-            formy = set(wszystkie_formy_osoby(o.imie, o.nazwisko, o.plec))
-            formy |= set(wszystkie_formy_osoby(r.get("imie"), r.get("nazwisko"), r.get("plec") or o.plec))
-            formy |= {w[2] for w in o.wzmianki} | set(r.get("formy", []))
-            if pid == a.pacjent and o.imie and imiona_w_dok[o.imie] == 1:
-                formy |= formy_imienia(o.imie, o.plec)
-            for f in formy:
+            rola = "PACJENT" if pid == a.pacjent else o.rola
+            plec = o.plec if o.plec_pewna else None
+            for f, p in self._formy(o, r, pid == a.pacjent, imiona_w_dok[o.imie] == 1).items():
                 if len(f) >= 3:
-                    mapa.setdefault(f, tok)
+                    tok = r["token"] if self.anonimowy or p in (None, "M") else f"{r['token'][:-1]}:{p}]"
+                    nosiciele.setdefault(f, {}).setdefault(pid, Nosiciel(plec, rola, tok))
+        for f, kto in nosiciele.items():
+            mapa[f] = next(iter(kto.values())).znacznik
+            if len(kto) > 1:
+                mapa.wieloznaczne[f] = list(kto.values())
+
+        pidy = set(a.pid_osob)
+        urodzenia = {data_klucz(t["wartosc"]): t["osoba"] for t in self.dane["tokeny"].values()
+                     if t["typ"] == "DATA_UR" and t["osoba"] in pidy}
+        urodzenia.update({i.klucz: a.pid_osob[i.osoba] if i.osoba is not None else None
+                          for i in a.ids if i.typ == "DATA_UR" and i.ukryj})
+        dzien0 = None if self.anonimowy else self._dzien0(a)
         for i in a.ids:
             if not i.ukryj:
                 continue
             pid = a.pid_osob[i.osoba] if i.osoba is not None else None
-            mapa[i.tekst] = self._token_id(i.typ, i.klucz, i.tekst, pid, nowe_tokeny)
+            zakres, odstep = None, ""
+            if i.typ in ("IMIE", "NAZWISKO"):
+                if i.tekst in mapa:
+                    continue        # to nazwisko osoby z listy
+                zakres = pid or a.pacjent or a.fid      # „Zosia” u innego pacjenta to inne dziecko
+            elif i.typ == "DATA" and i.klucz in urodzenia:
+                i, pid = replace(i, typ="DATA_UR"), urodzenia[i.klucz]
+            elif i.typ == "DATA" and dzien0 and data_klucz(i.tekst):
+                odstep = self._odstep(i.klucz, dzien0)
+            mapa[i.tekst] = self._znacznik(i, pid, nowe_tokeny, zakres, odstep)
         for tekst, pid in a.reczne:
             klucz = re.sub(r"\s+", " ", tekst.strip()).lower()
             mapa[tekst.strip()] = self._token_id("DANE", klucz, tekst.strip(), pid, nowe_tokeny)
+            mapa.wieloznaczne.pop(tekst.strip(), None)
+
+        if mapa.wieloznaczne:       # samo nazwisko, którego nie da się przypisać: osobny, neutralny znacznik
+            for m in self.regex_mapy(mapa).finditer(a.tekst):
+                if m.group(0) in mapa.wieloznaczne and mapa.rozstrzygnij(m) is None:
+                    mapa.nieustalone[m.group(0)] += 1
+            for f in mapa.wieloznaczne:
+                i = Identyfikator("NAZWISKO", 0, 0, f, f.lower())
+                mapa.neutralne[f] = mapa[f] = self._znacznik(i, None, nowe_tokeny, a.pacjent or a.fid) \
+                    if f in mapa.nieustalone else "[NAZWISKO]"
         return mapa, nowe_tokeny
 
     @staticmethod
@@ -338,7 +544,7 @@ class Silnik:
         mapa, _ = self.mapa_zamian(a)
         self.dane["licznik_n"] = licznik
         rx = self.regex_mapy(mapa)
-        return rx.sub(lambda m: mapa[m.group(0)], a.tekst), mapa
+        return rx.sub(mapa.zamien, a.tekst), mapa
 
     # ================= kontrola szczelności =================
     def _znane_wartosci(self, pidy_dok, a):
@@ -348,14 +554,15 @@ class Silnik:
             if o.get("pesel"):
                 szukane.add(o["pesel"])
             if pid in pidy_dok:
-                szukane |= {f for f in wszystkie_formy_osoby(o.get("imie"), o.get("nazwisko"), o.get("plec") or "M")
-                            if len(f) >= 3}
+                for nazwisko in [o.get("nazwisko"), *o.get("poprzednie", [])]:
+                    szukane |= {f for f in wszystkie_formy_osoby(o.get("imie"), nazwisko, o.get("plec") or "M")
+                                if len(f) >= 3}
             elif o.get("imie") and o.get("nazwisko"):
                 szukane.add(f"{o['imie']} {o['nazwisko']}")
                 szukane.add(f"{o['nazwisko']} {o['imie']}")
         for t in self.dane["tokeny"].values():
             if t["typ"] in ("PESEL", "TELEFON", "EMAIL", "DOWOD", "KONTO", "NIP") and len(t["wartosc"]) >= 5:
-                szukane.add(t["wartosc"])
+                szukane |= {t["wartosc"], *t.get("warianty", {}).values()}
         for i in a.ids:
             if i.ukryj:
                 szukane.add(i.tekst)
@@ -405,6 +612,8 @@ class Silnik:
             self.zapisz()
             return "do_decyzji", None, lista
         # 1) nowe osoby do rejestru + zapamiętane formy
+        dzien0 = self._dzien0(a)
+        nazwiska = {}
         for k, o in enumerate(a.osoby):
             pid = a.pid_osob[k]
             if not o.ukryj:
@@ -417,8 +626,19 @@ class Silnik:
             if not r.get("imie") and o.imie:
                 r["imie"] = o.imie
             pesel = next((i.klucz for i in a.ids if i.typ == "PESEL" and i.osoba == k), None)
-            if pesel and not r.get("pesel"):
+            if pesel and not r.get("pesel") and not any(x.get("pesel") == pesel for x in self.dane["osoby"].values()):
                 r["pesel"] = pesel
+            if pesel and r.get("pesel") == pesel and o.imie and o.imie == r.get("imie") and o.nazwisko not in self._nazwiska(r) \
+                    and not self._ta_sama_forma(o, r):
+                r["poprzednie"] = self._nazwiska(r)     # zmiana nazwiska: bieżące z najnowszego dokumentu
+                r["nazwisko"] = o.nazwisko
+            ur = next((data_klucz(i.tekst) for i in a.ids if i.typ == "DATA_UR" and i.osoba == k), None)
+            if ur and not r.get("ur"):
+                r["ur"] = ur
+            if o.imie and o.nazwisko and o.nazwisko in r.get("poprzednie", []):
+                nazwiska[pid] = o.nazwisko      # dokument sprzed zmiany wraca z nazwiskiem, które w nim było
+            elif r.get("nazwisko"):
+                nazwiska.setdefault(pid, r["nazwisko"])
             r["formy"] = sorted(set(r.get("formy", [])) | {w[2] for w in o.wzmianki})
             self.dane["tokeny"].setdefault(r["token"], {"typ": "OSOBA_NAZWA", "osoba": pid,
                                                         "wartosc": "", "klucz": pid})
@@ -426,12 +646,16 @@ class Silnik:
                 x for x in (r.get("imie"), r.get("nazwisko")) if x)
         if a.pacjent in a.nowe:   # pacjent wybrany ręcznie, bez ukrytej osoby
             self.dane["osoby"][a.pacjent] = a.nowe.pop(a.pacjent)
+        if a.pacjent in self.dane["osoby"] and dzien0:
+            self.dane["osoby"][a.pacjent].setdefault("dzien0", dzien0)
+        if not self.anonimowy:
+            p["nazwiska"] = nazwiska
         # 2) zamiana w dokumencie
         mapa, nowe_tokeny = self.mapa_zamian(a)
         self.dane["tokeny"].update(nowe_tokeny)
         dane = self.z_sejfu(a.fid)
         rx = self.regex_mapy(mapa)
-        wyj, _licz, _ = D.zamien_plik(dane, p["nazwa"], rx, lambda m: mapa[m.group(0)], czysc=True)
+        wyj, _licz, _ = D.zamien_plik(dane, p["nazwa"], rx, mapa.zamien, czysc=True)
         # 3) kontrola szczelności; znane wycieki osób dopisujemy i powtarzamy raz
         wycieki = self.kontrola(wyj, p["nazwa"], a)
         if wycieki:
@@ -439,11 +663,12 @@ class Silnik:
                 for pid, o in self.dane["osoby"].items():
                     if w in wszystkie_formy_osoby(o.get("imie"), o.get("nazwisko"), o.get("plec") or "M") \
                             or w == o.get("pesel"):
+                        mapa.wieloznaczne.pop(w, None)
                         mapa[w] = o["token"] if w != o.get("pesel") else \
                             self._token_id("PESEL", w, w, pid, self.dane["tokeny"])
                         break
             rx = self.regex_mapy(mapa)
-            wyj, _licz, _ = D.zamien_plik(dane, p["nazwa"], rx, lambda m: mapa[m.group(0)], czysc=True)
+            wyj, _licz, _ = D.zamien_plik(dane, p["nazwa"], rx, mapa.zamien, czysc=True)
             wycieki = self.kontrola(wyj, p["nazwa"], a)
         rob = os.path.splitext(p["nazwa"])[1].lower()
         fmt = p.get("format") or rob
@@ -486,8 +711,9 @@ class Silnik:
         return pod, f"dokument_{p['nr_ai']:03d}"
 
     # ================= przywracanie =================
-    def przywroc_dane(self, dane, nazwa, tlo_komorki=False):
-        """Zamienia znaczniki na prawdziwe dane. Zwraca (bajty, liczba, nieznane, pacjenci)."""
+    def przywroc_dane(self, dane, nazwa, tlo_komorki=False, nazwiska=None):
+        """Zamienia znaczniki na prawdziwe dane. Zwraca (bajty, liczba, nieznane, pacjenci).
+        nazwiska: {pid: nazwisko} z oryginału, gdy osoba zmieniła je później."""
         nieznane, pacjenci = set(), Counter()
         tokeny = self.dane["tokeny"]
 
@@ -500,11 +726,18 @@ class Silnik:
             if tok.startswith("[PACJENT_"):
                 pacjenci[t["osoba"]] += 1
             przyp = m.group(2)
-            if przyp and t["typ"] == "OSOBA_NAZWA":
-                przyp = {"ms": "Ms"}.get(przyp.lower(), przyp.upper())
+            przyp = przyp and {"ms": "Ms"}.get(przyp.lower(), przyp.upper())
+            if t["typ"] == "OSOBA_NAZWA":
                 r = self.dane["osoby"].get(t["osoba"])
-                if r and (r.get("imie") or r.get("nazwisko")):
-                    return odmien_osobe(r.get("imie"), r.get("nazwisko"), r.get("plec") or "M", przyp)
+                nazwisko = r and ((nazwiska or {}).get(t["osoba"]) or r.get("nazwisko"))
+                if przyp in PRZYPADKI and r and (r.get("imie") or nazwisko):
+                    return odmien_osobe(r.get("imie"), nazwisko, r.get("plec") or "M", przyp)
+                if r and nazwisko != r.get("nazwisko"):
+                    return " ".join(x for x in (r.get("imie"), nazwisko) if x)
+            elif przyp in t.get("warianty", {}):
+                return t["warianty"][przyp]
+            elif przyp in PRZYPADKI and t.get("baza"):
+                return odmien_pojedyncze(t["baza"], t.get("plec") or "M", przyp, t["typ"] == "IMIE")
             return t["wartosc"]
 
         wyj, licz, _ = D.zamien_plik(dane, nazwa, RX_TOKEN, f, zaznacz=True, tlo_komorki=tlo_komorki)
@@ -537,7 +770,8 @@ class Silnik:
             cel = orig.get("format") or os.path.splitext(orig["nazwa"])[1].lower()
         # w .xlsx żółte tło komórki przeżywa konwersję (podświetlenie tekstu w komórce nie)
         wyj, licz, nieznane, pacjenci = self.przywroc_dane(dane, os.path.splitext(nazwa)[0] + ext_rob,
-                                                           tlo_komorki=(cel == ".xlsx"))
+                                                           tlo_komorki=(cel == ".xlsx"),
+                                                           nazwiska=orig and orig.get("nazwiska"))
         ext_cel = ext_rob
         if cel != ext_rob:
             try:

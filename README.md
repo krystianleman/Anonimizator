@@ -24,6 +24,26 @@ Pliki dla AI mają neutralne nazwy (`dokument_001`), a powiązanie z oryginałem
 Unieważniony klucz i stare hasło przestają otwierać sejf i jego kopie na dysku. Klucz główny się nie zmienia, więc kto wcześniej
 skopiował stary plik rejestru i ma stary klucz, nadal może go otworzyć.
 
+## Znaczniki i relacje (od 0.5)
+Program pilnuje, kto jest kim, żeby AI nie pomyliła osób o wspólnym nazwisku lub imieniu.
+
+| zapis | znaczenie |
+|---|---|
+| `[PACJENT_4821:D]` | ta sama osoba, inny przypadek: `:D` kogo, `:C` komu, `:B` biernik, `:N` z kim, `:Ms` o kim, `:W` wołacz |
+| `[DATA_N0007+2d:2]` | ta sama data co `[DATA_N0007+2d]`, tylko inaczej zapisana w dokumencie |
+| `[DATA_N0007+2d]`, `-30d`, `+3m` | odstęp od pierwszego dnia pacjenta: 2 dni później, 30 dni wcześniej, 3 miesiące później |
+| `[NAZWISKO_…]` | z dokumentu nie wynika, o którą osobę o tym nazwisku chodzi; program o tym ostrzega |
+
+- „Pani Nowak” i „dr Nowak” trafiają do właściwej osoby według płci i roli. Zdrobnienie („Zosia”, „Zosi”) i zmiana nazwiska nie tworzą nowej osoby.
+- Gdy pacjent zgadza się tylko z imienia i nazwiska, program pyta „Ten sam pacjent?”. Odpowiedź „Nie” daje imiennikowi własny znacznik.
+- Odstępy między datami są widoczne dla AI, same daty nie.
+
+Czego jeszcze nie rozróżnia:
+- dwóch osób o tym samym imieniu i nazwisku w jednym dokumencie (np. matka i córka) – mają jeden znacznik,
+- „dr Zieliński” po przywróceniu może wrócić z imieniem („dr Piotr Zieliński”), jeśli program je zna,
+- zdrobnienie użyte tylko w odmianie („Zosi”, „Zosią”) i odmieniona miejscowość mogą dostać dwa znaczniki,
+- pliki przygotowane wersją 0.4 mają stare znaczniki: przywracanie działa, ale nowe relacje pojawią się po ponownym przygotowaniu.
+
 ## Wymagania
 - Windows 10/11 x64, ok. 2 GB na dysku i ok. 2,3 GB wolnej pamięci RAM.
 - Karta NVIDIA od GTX 16 / RTX 20 ze sterownikiem 580 lub nowszym przyspiesza wykrywanie. Bez niej program sam liczy na procesorze.

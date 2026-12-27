@@ -167,6 +167,8 @@ class OknoSprawdzania(tk.Toplevel):
                                f"{silnik.osoba(analiza.pacjent, analiza)['token']}"
                                + ("  (NOWY)" if analiza.pacjent in analiza.nowe else ""), "wykryty"))
         self.opcje.append(("— bez pacjenta (dokument ogólny) —", None))
+        if analiza.pacjent in analiza.pid_osob and analiza.pacjent not in analiza.nowe:
+            self.opcje.append(("— nowy pacjent (inna osoba o tym samym imieniu i nazwisku) —", "nowy"))
         for pid, nazwa, tok in silnik.pacjenci():
             if pid != analiza.pacjent:
                 self.opcje.append((f"{nazwa}  {tok}", pid))
@@ -224,6 +226,8 @@ class OknoSprawdzania(tk.Toplevel):
         self.a.pid_osob, self.a.nowe, self.a.pacjent = list(pid_osob), dict(nowe), pacjent
         if wybor is None:
             self.a.pacjent = None
+        elif wybor == "nowy":
+            self.s.rozdziel(self.a, self.a.pid_osob.index(self.a.pacjent))
         elif wybor != "wykryty":
             self.s.ustaw_pacjenta(self.a, wybor)
         self.odswiez()
@@ -246,7 +250,7 @@ class OknoSprawdzania(tk.Toplevel):
         self.podglad.insert("1.0", tekst)
         start = "1.0"
         while True:
-            pos = self.podglad.search(r"\[[A-Z_]+_(N?\d{1,5})(_\d+)?\]", start, stopindex="end", regexp=True,
+            pos = self.podglad.search(r"\[[A-Z_]+_(N?\d{1,5})(_\d+)?([+-]\d+[dm])?(:\w+)?\]", start, stopindex="end", regexp=True,
                                       count=(licz := tk.IntVar()))
             if not pos:
                 break
@@ -848,6 +852,17 @@ class Aplikacja(tk.Tk):
             icon="warning", default="no", parent=self)
         return self.s.zatwierdz(a, pomin=pomin, zgoda_obiekty=zgoda)
 
+    def _zapytaj_o_imiennikow(self, a):
+        """Pacjent dopasowany tylko po imieniu i nazwisku: ten sam człowiek czy imiennik?"""
+        for k in a.pytania:
+            pid = a.pid_osob[k]
+            if not messagebox.askyesno(
+                    "Ten sam pacjent?",
+                    f"Dokument: {a.nazwa}\n\n{a.osoby[k].nazwa} jest już w rejestrze jako {self.s.osoba(pid, a)['token']}, "
+                    "ale ani PESEL, ani data urodzenia nie potwierdzają, że to ta sama osoba.\n\n"
+                    "Tak – to ten sam pacjent.\nNie – to ktoś inny: dostanie własny znacznik.", parent=self):
+                self.s.rozdziel(a, k)
+
     def importuj(self, zapamietane=False):
         zrodla = list(self.s.dane.get("zrodla", []))
         if not zapamietane:
@@ -896,6 +911,7 @@ class Aplikacja(tk.Tk):
                 self.log(f"   BŁĄD analizy: {e}", "blad")
                 problemy += 1
                 continue
+            self._zapytaj_o_imiennikow(a)
             decyzja = "zapisz"
             if self.tryb == "anon" or self.sprawdzaj.get() or a.uwagi or p["status"] == "wyciek":
                 decyzja = OknoSprawdzania(self, self.s, a, nr, len(pliki)).decyzja
@@ -1022,6 +1038,7 @@ class Aplikacja(tk.Tk):
             except Exception as e:
                 self.log(f"BŁĄD analizy {p['nazwa']}: {e}", "blad")
                 return
+            self._zapytaj_o_imiennikow(a)
             o = OknoSprawdzania(self, self.s, a, 1, 1)
             if o.decyzja in ("zapisz", "pomin"):
                 try:

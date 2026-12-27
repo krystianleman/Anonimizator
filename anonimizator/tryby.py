@@ -37,7 +37,6 @@ class RejestrRAM:
 
 class SilnikBezSejfu(Silnik):
     bez_sejfu = True
-    anonimowy = False
 
     def __init__(self, folder):
         super().__init__(folder)
@@ -103,7 +102,7 @@ class SilnikAnonimowy(SilnikBezSejfu):
             a.nowe[pid].update(rola="OSOBA", token=f"[OSOBA_{k + 1}]")
         return a
 
-    def _token_id(self, typ, klucz, tekst, pid, nowe_tokeny):
+    def _token_id(self, typ, klucz, tekst, pid, nowe_tokeny, zakres=None):
         wszystkie = {**self.dane["tokeny"], **nowe_tokeny}
         for tok, t in wszystkie.items():
             if t["typ"] == typ and t["klucz"] == klucz:

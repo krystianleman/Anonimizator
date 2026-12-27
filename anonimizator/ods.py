@@ -408,7 +408,8 @@ def zamien_ods(dane: bytes, regex, funkcja, zaznacz=False, czysc=False, tlo_komo
 
     def bez_nawiasow(m):
         w = funkcja(m)
-        return None if w is None else w.replace("[", "").replace("]", "")
+        # nazwa arkusza nie może mieć dwukropka, więc dopisek formy odpada
+        return None if w is None else re.sub(r"^\[([A-Z_]+_N?\d+(?:_\d+)?)[^\]]*\]$", r"\1", w).replace("[", "").replace("]", "")
 
     for n, root in drzewa.items():
         if n == "content.xml":

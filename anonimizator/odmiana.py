@@ -76,6 +76,9 @@ def _m_przymiotnik(base):
     return f
 
 
+_MIEKKIE = ("si", "zi", "ci", "ni")
+
+
 def _k_rzeczownik(base):
     """Rzeczownik na -a: Anna, Maria, Agnieszka, Kuba, Zaręba."""
     f = _pusty()
@@ -96,6 +99,10 @@ def _k_rzeczownik(base):
     f["B"].add(t + "ę")
     f["N"].add(t + "ą")
     f["W"].add(t + "o")
+    if t.endswith(_MIEKKIE):    # Zosia, Kasia, Ania: Zosi, Zosiu
+        for p in ("D", "C", "Ms"):
+            f[p].add(t)
+        f["W"].add(t + "u")
     return f
 
 
@@ -286,6 +293,11 @@ def _wybierz(zbior, base, przypadek, imie):
     formy = sorted(zbior)
     if len(formy) == 1:
         return formy[0]
+    if base.endswith("a") and base[:-1].endswith(_MIEKKIE) and przypadek in ("D", "C", "Ms", "W"):
+        zdrobnienie = base not in _IMIONA       # Zosia: Zosi, Zosiu; Stefania: Stefanii, Stefanio
+        if przypadek == "W":
+            return base[:-1] + ("u" if zdrobnienie else "o")
+        return base[:-1] + ("" if zdrobnienie else "i")
     if przypadek == "Ms":
         # 1) formy z regułą zmiękczenia (Piotrze, Pawle, Michale), najkrótsza = od właściwego tematu
         b = base.lower()
@@ -321,3 +333,41 @@ def odmien_osobe(imie, nazwisko, plec, przypadek):
     if nazwisko:
         czesci.append(_wybierz(odmiana_nazwiska(nazwisko, plec)[przypadek], nazwisko, przypadek, False))
     return " ".join(czesci)
+
+
+def formy_z_przypadkiem(imie, nazwisko, plec):
+    """{napis: przypadek} dla tych samych napisów co wszystkie_formy_osoby. Napis pasujący do kilku przypadków
+    dostaje ten, z którego przy przywracaniu powstanie dokładnie taki sam napis."""
+    wynik = {}
+    if not nazwisko:
+        return wynik
+    for p in PRZYPADKI:
+        wynik.setdefault(odmien_osobe(None, nazwisko, plec, p), p)
+        if imie:
+            wynik.setdefault(odmien_osobe(imie, nazwisko, plec, p), p)
+    fn = odmiana_nazwiska(nazwisko, plec)
+    fi = odmiana_imienia(imie, plec) if imie else _pusty()
+    for p in PRZYPADKI:
+        for b in fn[p]:
+            wynik.setdefault(b, p)
+            for a in fi[p]:
+                wynik.setdefault(f"{a} {b}", p)
+                wynik.setdefault(f"{b} {a}", p)
+    for f, p in list(wynik.items()):
+        wynik.setdefault(f.upper(), p)
+    return wynik
+
+
+def przypadek_pojedynczego(wyraz, baza, plec):
+    """Przypadek samego imienia (zdrobnienia) lub nazwiska; None = to nie jest odmiana tej bazy."""
+    w = tytul(wyraz)
+    for odm in (odmiana_imienia(baza, plec), odmiana_nazwiska(baza, plec)):
+        for p in PRZYPADKI:
+            if w in odm[p]:
+                return p
+    return None
+
+
+def odmien_pojedyncze(baza, plec, przypadek, imie=True):
+    odm = odmiana_imienia(baza, plec) if imie else odmiana_nazwiska(baza, plec)
+    return _wybierz(odm[przypadek], baza, przypadek, imie)
