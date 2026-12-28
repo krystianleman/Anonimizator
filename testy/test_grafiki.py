@@ -20,7 +20,7 @@ from docx.oxml import parse_xml  # noqa: E402
 from docx.shared import Inches  # noqa: E402
 
 from anonimizator import dokumenty as D, grafiki as G, ods as O  # noqa: E402
-from anonimizator.konwersja import konwertuj, znajdz_soffice  # noqa: E402
+from anonimizator.konwersja import konwertuj, srodowisko, znajdz_soffice  # noqa: E402
 from anonimizator.tryby import SilnikAnonimowy, SilnikBezSejfu  # noqa: E402
 
 WYNIKI = []
@@ -143,7 +143,7 @@ def zrob_ods(sc):
     tmp = os.path.join(kat, "_a.xlsx")
     wb.save(tmp)
     subprocess.run([znajdz_soffice(), "--headless", "--convert-to", "ods", "--outdir", kat, tmp],
-                   capture_output=True, timeout=180)
+                   capture_output=True, timeout=180, env=srodowisko())
     os.remove(logo)
     os.remove(tmp)
     zr = zipfile.ZipFile(os.path.join(kat, "_a.ods"))
@@ -202,7 +202,7 @@ def main():
         tmp = os.path.join(baza, "dziecko_doc.docx")
         open(tmp, "wb").write(docx)
         subprocess.run([znajdz_soffice(), "--headless", "--convert-to", "doc", "--outdir", zr, tmp],
-                       capture_output=True, timeout=180)
+                       capture_output=True, timeout=180, env=srodowisko())
         zrob_ods(os.path.join(zr, "arkusz.ods"))
         zrob_xlsx(os.path.join(zr, "tabela.xlsx"), baza)
         sprawdz("fikcyjne źródła zawierają grafiki (docx, ods)", len(pliki_graficzne(docx)) >= 6

@@ -16,7 +16,7 @@ from docx import Document  # noqa: E402
 
 from anonimizator import dokumenty as D  # noqa: E402
 from anonimizator import ods as O  # noqa: E402
-from anonimizator.konwersja import BladKonwersji, znajdz_soffice, konwertuj  # noqa: E402
+from anonimizator.konwersja import BladKonwersji, znajdz_soffice, konwertuj, srodowisko  # noqa: E402
 from anonimizator.silnik import Silnik, RX_TOKEN  # noqa: E402
 
 WYNIKI = []
@@ -88,7 +88,7 @@ def zrob_ods(sc):
     if not soffice:
         raise RuntimeError("Brak LibreOffice – nie da się przygotować testowego .ods")
     subprocess.run([soffice, "--headless", "--convert-to", "ods", "--outdir", kat, tmp],
-                   capture_output=True, timeout=180)
+                   capture_output=True, timeout=180, env=srodowisko())
     os.replace(os.path.join(kat, "_arkusz.ods"), sc)
     os.remove(tmp)
 
@@ -166,7 +166,7 @@ def main():
         tmp_docx = os.path.join(baza, "bro.docx")
         zrob_docx_do_doc(tmp_docx)
         subprocess.run([soffice, "--headless", "--convert-to", "doc", "--outdir", zr, tmp_docx],
-                       capture_output=True, timeout=180)
+                       capture_output=True, timeout=180, env=srodowisko())
         sprawdz("przygotowano plik .doc do testu", os.path.isfile(os.path.join(zr, "bro.doc")))
         # konwersja musi działać, gdy równolegle pracują inne procesy soffice (np. otwarty LibreOffice)
         import threading
@@ -181,7 +181,7 @@ def main():
                 wyn_rown.append(str(e))
 
         obcy = subprocess.Popen([soffice, "--headless", "--convert-to", "ods", "--outdir", baza,
-                                 os.path.join(zr, "helena.xlsx")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 os.path.join(zr, "helena.xlsx")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=srodowisko())
         watki = [threading.Thread(target=rown) for _ in range(3)]
         for w in watki:
             w.start()
@@ -283,7 +283,7 @@ def main():
             sc = os.path.join(kat, "g.ods")
             open(sc, "wb").write(gotowy)
             subprocess.run([soffice, "--headless", "--convert-to", "csv", "--outdir", kat, sc],
-                           capture_output=True, timeout=180)
+                           capture_output=True, timeout=180, env=srodowisko())
             csv = os.path.join(kat, "g.csv")
             sprawdz("LibreOffice otwiera przywrócony .ods (konwersja do CSV działa)", os.path.isfile(csv)
                     and "Malinowska" in open(csv, encoding="utf-8", errors="replace").read())
@@ -292,7 +292,7 @@ def main():
             sc2 = os.path.join(ai_csv_dir, "a.ods")
             open(sc2, "wb").write(open(ods_ai, "rb").read())
             subprocess.run([soffice, "--headless", "--convert-to", "csv", "--outdir", ai_csv_dir, sc2],
-                           capture_output=True, timeout=180)
+                           capture_output=True, timeout=180, env=srodowisko())
             sprawdz("LibreOffice otwiera także .ods dla AI", os.path.isfile(os.path.join(ai_csv_dir, "a.csv")))
 
         # --- .doc/.xlsx/.docx/.txt/.md: przywracanie w formacie ORYGINAŁU ---

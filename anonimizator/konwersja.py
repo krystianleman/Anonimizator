@@ -38,6 +38,11 @@ def znajdz_soffice():
     return None
 
 
+def srodowisko():
+    """Bez listy drukarek: inaczej soffice przy starcie łączy się z drukarką domyślną i potrafi pokazać jej okno."""
+    return {**os.environ, "SAL_DISABLE_PRINTERLIST": "1"}
+
+
 def mozna_konwertowac(z_ext, do_ext):
     return any(z_ext in g and do_ext in g for g in GRUPY)
 
@@ -68,7 +73,7 @@ def konwertuj(dane: bytes, z_ext: str, do_ext: str) -> bytes:
             profil = "file:///" + os.path.join(kat, f"profil{proba}").replace("\\", "/")
             try:
                 subprocess.run([soffice, f"-env:UserInstallation={profil}", "--headless", "--convert-to",
-                                FILTRY[do_ext], "--outdir", wyj_kat, we], capture_output=True, timeout=180,
+                                FILTRY[do_ext], "--outdir", wyj_kat, we], capture_output=True, timeout=180, env=srodowisko(),
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except subprocess.TimeoutExpired:
                 raise BladKonwersji("Konwersja trwała za długo (LibreOffice nie odpowiada).")

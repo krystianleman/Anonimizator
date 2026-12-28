@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -181,6 +182,13 @@ def test_odznaczone():
     sprawdz("nic nieodznaczone: nie ma o co pytać", s.odznaczone(a) == [])
     sprawdz("kontrola nadal wykrywa ukrywane dane", {"600 100 200", "Jan Kowalski"} <= set(
         s.kontrola(s.z_sejfu(a.fid), a.nazwa, a)))
+    # odznaczony fragment nie może schować przed kontrolą dłuższej ukrytej wartości, która została w wyniku
+    a.osoby, a.pid_osob, a.reczne = [], [], []
+    a.ids = [SimpleNamespace(tekst="Lipowa 5 Gostynin", ukryj=True), SimpleNamespace(tekst="Gostynin", ukryj=False)]
+    w = s.kontrola("Adres: ul. Lipowa 5\nGostynin. Urodzony: Gostynin.".encode(), "x.txt", a)
+    sprawdz("odznaczony fragment nie chowa wycieku ukrytej wartości", w == ["Lipowa 5 Gostynin"], w)
+    w = s.kontrola("Urodzony: Gostynin.".encode(), "x.txt", a)
+    sprawdz("sama odznaczona wartość nie jest wyciekiem", w == [], w)
 
 
 if __name__ == "__main__":

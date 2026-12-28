@@ -691,16 +691,18 @@ class Silnik:
         tekst = RX_ZNACZNIK_W_WYNIKU.sub(
             lambda m: "[]" if f"[{m[1].replace('_5f_', '_')}]" in tokeny else m[0], tekst).replace("[NAZWISKO]", "[]")
         jawne = sorted({f for _opis, formy in self.odznaczone(a) for f in formy if f}, key=len, reverse=True)
-        if jawne:       # świadomie odznaczone: użytkownik już o nich zdecydował
-            tekst = re.sub("|".join(map(wzor_wartosci, jawne)), "[]", tekst)
         plaski = re.sub(r"\s+", " ", tekst)
-        wycieki = set()
-        for m in re.finditer(r"(?<!\d)\d{11}(?!\d)", tekst):
-            if pesel_ok(m.group()):
-                wycieki.add(m.group())
+        # świadomie odznaczone: trafienie nie liczy się tylko, gdy w całości leży w odznaczonej wartości. Tekstu nie wolno
+        # wcześniej zamazywać, bo odznaczony fragment (np. miejscowość) rozbiłby dłuższą ukrytą wartość (adres)
+        odkryte = [m.span() for m in re.finditer("|".join(map(wzor_wartosci, jawne)), plaski)] if jawne else []
+
+        def widac(wzor):
+            return (m for m in re.finditer(wzor, plaski) if not any(a <= m.start() and m.end() <= b for a, b in odkryte))
+
+        wycieki = {m.group() for m in widac(r"(?<!\d)\d{11}(?!\d)") if pesel_ok(m.group())}
         pidy = {a.pid_osob[k] for k, o in enumerate(a.osoby) if o.ukryj}
         for s in self._znane_wartosci(pidy, a):
-            if re.search(wzor_wartosci(s), plaski):
+            if any(widac(wzor_wartosci(s))):
                 wycieki.add(s)
         return sorted(wycieki)
 

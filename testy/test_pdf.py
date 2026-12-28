@@ -21,7 +21,7 @@ from docx import Document  # noqa: E402
 
 import pobierz_ocr as P  # noqa: E402
 from anonimizator import dokumenty as D, odczyt_skanow as OCR, pdf as PDF  # noqa: E402
-from anonimizator.konwersja import znajdz_soffice  # noqa: E402
+from anonimizator.konwersja import srodowisko, znajdz_soffice  # noqa: E402
 from anonimizator.odczyt_skanow.surya import silnik_ocr as SO  # noqa: E402
 from anonimizator.silnik import Silnik  # noqa: E402
 from anonimizator.tryby import SilnikBezSejfu  # noqa: E402
@@ -68,7 +68,7 @@ def do_pdf(docx, haslo=None):
                  '"DocumentOpenPassword":{"type":"string","value":"%s"}}' % haslo)
     profil = Path(kat, "_profil").as_uri()
     subprocess.run([znajdz_soffice(), f"-env:UserInstallation={profil}", "--headless", "--convert-to", filtr,
-                    "--outdir", kat, docx], capture_output=True, timeout=180, check=True)
+                    "--outdir", kat, docx], capture_output=True, timeout=180, check=True, env=srodowisko())
     with open(os.path.splitext(docx)[0] + ".pdf", "rb") as f:
         return f.read()
 
