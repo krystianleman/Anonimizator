@@ -5,6 +5,7 @@ Działa lokalnie, bez sieci. Brak którejkolwiek warstwy = błąd (bez cichego z
 
 import copy
 import ctypes
+import gc
 import os
 import sys
 import threading
@@ -80,9 +81,9 @@ def _na_karcie(wzor):
 class _FastPDN:
     """FastPDN na karcie, a gdy jej brak albo zawiedzie w trakcie – na procesorze."""
 
-    def __init__(self, procesor):
+    def __init__(self, procesor, karta=True):
         self.procesor = procesor
-        self.karta = _na_karcie(procesor)
+        self.karta = _na_karcie(procesor) if karta else None
 
     def entities(self, tekst):
         karta = self.karta
@@ -93,8 +94,15 @@ class _FastPDN:
                 self.karta = None
         return self.procesor.entities(tekst)
 
+    def zwolnij_karte(self):
+        self.karta = None
+        gc.collect()        # sesja onnxruntime oddaje pamięć karty dopiero, gdy znika obiekt
 
-def _zaladuj():
+    def wez_karte(self):
+        self.karta = self.karta or _na_karcie(self.procesor)
+
+
+def _zaladuj(karta=True):
     global _modele
     with _blokada:
         if _modele is None:
@@ -107,17 +115,34 @@ def _zaladuj():
                 ner = next(g for g in straznicy if g.name == "spacy_ner")
                 nlp = ner._nlp = _Podsluch(ner._get_pipeline())
                 ner.cache_texts = 0     # przy trafieniu w pamięć podręczną podsłuch nic by nie dostał
-                _modele = (polanon, nlp, _FastPDN(FastPDN(katalog_fastpdn())))
+                _modele = (polanon, nlp, _FastPDN(FastPDN(katalog_fastpdn()), karta))
             except Exception as e:
                 raise BrakModeli(f"Modele wykrywania nie działają, dokument nie został przeanalizowany: {e}") from e
     return _modele
 
 
-def rozgrzej():
+def zwolnij_karte():
+    """Oddaje pamięć karty; reszta modeli zostaje w RAM. Do następnego wez_karte() liczy procesor."""
+    if _modele:
+        _modele[2].zwolnij_karte()
+
+
+def wez_karte():
+    """Modele gotowe do pracy, FastPDN na karcie (gdy jest wolna). Zwraca "karta" albo "procesor"."""
+    fast = _zaladuj(karta=False)[2]
+    fast.wez_karte()
+    return "karta" if fast.karta else "procesor"
+
+
+def gotowe():
+    return _modele is not None
+
+
+def rozgrzej(karta=True):
     """Ładowanie w tle przy starcie programu; błąd wyjdzie przy pierwszej analizie."""
     def w_tle():
         try:
-            _zaladuj()
+            _zaladuj(karta)
         except BrakModeli:
             pass
     threading.Thread(target=w_tle, daemon=True).start()

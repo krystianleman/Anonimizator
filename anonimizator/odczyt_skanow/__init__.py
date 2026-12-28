@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from .. import tymczasowe
+from ..praca import sprawdz_stop
 
 TU = Path(__file__).parent
 BAZA = Path(sys.executable).parent if getattr(sys, "frozen", False) else TU.parents[1]
@@ -74,6 +75,7 @@ def _surya(obrazy, kat, postep):
             gotowe, kiedy = 0, time.monotonic()
             while p.poll() is None:
                 time.sleep(0.3)
+                sprawdz_stop()      # zatrzymanie zabija odczyt w bloku finally
                 try:
                     n = int((k / "postep").read_text())
                 except (OSError, ValueError):
@@ -98,6 +100,24 @@ def _surya(obrazy, kat, postep):
         folder.usun()
 
 
+def _uruchom(polecenie, limit_s):
+    """Kod wyjścia procesu; proces ginie po czasie i po zatrzymaniu przez użytkownika."""
+    p = subprocess.Popen(polecenie, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=BEZ_OKNA)
+    try:
+        koniec = time.monotonic() + limit_s
+        while p.poll() is None:
+            sprawdz_stop()
+            if time.monotonic() > koniec:
+                raise subprocess.TimeoutExpired(polecenie, limit_s)
+            time.sleep(0.1)
+        return p.returncode
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+
+
 def _windows(obrazy):
     """Lista stron; strona = [(tekst, x0, x1, góra, dół)]."""
     folder = tymczasowe.Folder("anon_konw_")
@@ -106,15 +126,14 @@ def _windows(obrazy):
         for i, b in enumerate(obrazy):
             (k / f"{i:04d}.png").write_bytes(b)
         try:
-            r = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-                                str(TU / "windows" / "ocr.ps1"), str(k)], capture_output=True,
-                               timeout=60 + 20 * len(obrazy), creationflags=BEZ_OKNA)
+            r = _uruchom([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                str(TU / "windows" / "ocr.ps1"), str(k)], 60 + 20 * len(obrazy))
         except subprocess.TimeoutExpired:
             raise BladOCR("Odczyt skanu trwał za długo. Podziel dokument na mniejsze części.") from None
-        if r.returncode == 3:
+        if r == 3:
             raise BladOCR("Windows nie ma polskiego odczytu skanów. Ustawienia → Czas i język → Język: dodaj polski "
                           "z opcją „Optyczne rozpoznawanie znaków”.")
-        if r.returncode:
+        if r:
             raise BladOCR("Odczyt skanu się nie udał.")
         j = json.loads((k / "wynik.json").read_text(encoding="utf-8"))
         strony = []
@@ -140,7 +159,7 @@ def czytaj(obrazy, postep=lambda opis: None):
         if wolne is not None and wolne < WOLNE_NA_KARCIE_MB:
             postep(f"Karta jest zajęta (wolne {wolne} MB) – skan czyta OCR Windows (słabszy).")
         else:
-            postep(f"Odczytuję skan na karcie, stron: {len(obrazy)}. Okno przez chwilę nie odpowiada…")
+            postep(f"Odczytuję skan na karcie, stron: {len(obrazy)}.")
             try:
                 for i, t in enumerate(_surya(obrazy, kat, postep)):
                     if t is not None:

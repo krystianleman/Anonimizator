@@ -12,6 +12,7 @@ import time
 
 BLOKADA = ".uzywany"
 WZOR = re.compile(r"(?:anonimizator|anon_konw)_[a-z0-9_]{8}")
+USUWANIE_S = 5
 BEZ_BLOKADY_PO = 60      # s; folder bez blokady (z wersji do 0.3) musi być starszy niż moment tworzenia
 
 
@@ -24,8 +25,14 @@ class Folder:
         return [n for n in os.listdir(self.sciezka) if n != BLOKADA] if os.path.isdir(self.sciezka) else []
 
     def usun(self):
+        """Kończący się proces (odczyt skanu, LibreOffice) trzyma folder jeszcze przez chwilę, stąd ponawianie."""
         self.uchwyt.close()
-        shutil.rmtree(self.sciezka, ignore_errors=True)
+        koniec = time.monotonic() + USUWANIE_S
+        while True:
+            shutil.rmtree(self.sciezka, ignore_errors=True)
+            if not os.path.exists(self.sciezka) or time.monotonic() > koniec:
+                return
+            time.sleep(0.1)
 
 
 def sprzataj():

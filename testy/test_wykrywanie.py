@@ -143,7 +143,7 @@ def main():
     stary, warstwy._modele = warstwy._modele, None
     oryg, warstwy.katalog_fastpdn = warstwy.katalog_fastpdn, lambda: os.path.join(TU, "nie_ma")
     try:
-        wykrywanie.analizuj_tekst("Jan Kowalski")
+        warstwy.spany("Jan Kowalski")
         blad = False
     except warstwy.BrakModeli:
         blad = True

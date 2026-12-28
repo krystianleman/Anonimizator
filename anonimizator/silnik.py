@@ -2,6 +2,7 @@
 """Silnik programu: rejestr pacjentów ze stałymi znacznikami, import do sejfu,
 przygotowanie wersji dla AI, przywracanie danych, kontrola szczelności."""
 
+import copy
 import hashlib
 import os
 import re
@@ -45,6 +46,42 @@ ZDANIE_DLA_AI = (
 )
 
 
+POWODY_ODMOWY = {"wyciek": "Kontrola szczelności: w wyniku zostały dane: ",
+                 "do_decyzji": "Obrazy lub pliki, których program nie sprawdza: "}
+
+# znacznik w gotowym pliku, także bez nawiasów i z podkreśleniem zapisanym w nazwie stylu jako _5f_
+RX_ZNACZNIK_W_WYNIKU = re.compile(r"\[?((?:" + TYPY_TOKENOW + r")(?:_|_5f_)N?\d{1,5}(?:(?:_|_5f_)\d+)?)(?![\d.])"
+                                  r"(?:[+-]\d+[dm])?(?::\w{1,3})?\]?")
+
+
+# ---------------- granice wartości: jedne zasady dla ukrywania i dla kontroli ----------------
+
+def splaszcz(tekst):
+    return re.sub(r"\s+", " ", tekst.strip())
+
+
+def _granice(tekst):
+    """(warunek przed, warunek po). Cyfry nie mogą sąsiadować z cyfrą, litery z literą: „12.03.2015r.”
+    i „tel600100200” to nadal te same dane, a „Ogród” w „Ogródkiem” to inne słowo."""
+    if re.fullmatch(r"\d{1,4}", tekst):
+        return r"(?<!\w)", r"(?!\w)"           # „12” to nie część „12mg”
+    numer = len(re.findall(r"\d", tekst)) >= 5  # numer z literami na brzegu („ABC123456”) nie jest słowem
+
+    def warunek(znak, cyfra, litera):
+        return cyfra if znak.isdigit() else litera if znak.isalpha() and not numer else ""
+    return warunek(tekst[0], r"(?<!\d)", r"(?<![^\W\d_])"), warunek(tekst[-1], r"(?!\d)", r"(?![^\W\d_])")
+
+
+def _rdzen(tekst, odstep=r"\s+"):
+    return odstep.join(map(re.escape, tekst.split()))
+
+
+def wzor_wartosci(tekst):
+    """Wyrażenie znajdujące wartość w tekście; odstępy między wyrazami mogą być dowolne."""
+    przed, po = _granice(splaszcz(tekst))
+    return przed + _rdzen(tekst) + po
+
+
 def data_z_pesel(p):
     if not pesel_ok(p):
         return None
@@ -70,10 +107,21 @@ class Mapa(dict):
         self.wieloznaczne = {}          # napis -> [Nosiciel]
         self.neutralne = {}
         self.nieustalone = Counter()
+        self.wymuszone = set()          # ukrywane bez względu na sąsiednie litery i odstępy
+        self._indeks = None
+
+    def klucz(self, napis):
+        """Pozycja mapy, do której należy znaleziony napis (w dokumencie odstępy mogą być inne niż w mapie)."""
+        if napis in self:
+            return napis
+        if self._indeks is None or self._indeks[0] != len(self):
+            self._indeks = (len(self), {splaszcz(k): k for k in self}, {re.sub(r"\s", "", k): k for k in self})
+        _, pojedyncze, bez = self._indeks
+        return pojedyncze.get(splaszcz(napis)) or bez[re.sub(r"\s", "", napis)]
 
     def rozstrzygnij(self, m):
         przed = m.string[max(0, m.start() - 60):m.start()].rsplit("\n", 1)[-1]
-        kto = self.wieloznaczne[m.group(0)]
+        kto = self.wieloznaczne[self.klucz(m.group(0))]
         rola, pan = tytul_przed(przed)
         if rola == "LEKARZ":
             kto = [x for x in kto if x.rola == "LEKARZ"]
@@ -85,7 +133,7 @@ class Mapa(dict):
         return kto[0].znacznik if len(kto) == 1 else None
 
     def zamien(self, m):
-        s = m.group(0)
+        s = self.klucz(m.group(0))
         if s in self.wieloznaczne:
             return self.rozstrzygnij(m) or self.neutralne[s]
         return self[s]
@@ -124,6 +172,14 @@ class Analiza:
     pacjent: str | None = None           # pid pacjenta dokumentu (folder)
     uwagi: list = field(default_factory=list)
     pytania: list = field(default_factory=list)    # indeksy pacjentów dopasowanych tylko po imieniu i nazwisku
+    wymuszone: set = field(default_factory=set)    # teksty z reczne ukrywane także wewnątrz słów
+
+    def wymus(self, teksty):
+        """„Ukryj to i zapisz”: teksty wskazane przez kontrolę mają zniknąć bez względu na otoczenie."""
+        for t in teksty:
+            if t not in [x[0] for x in self.reczne]:
+                self.reczne.append((t, self.pacjent))
+            self.wymuszone.add(t)
 
 
 class Silnik:
@@ -213,7 +269,10 @@ class Silnik:
     def importuj_plik(self, sciezka, postep=lambda opis: None):
         """Szyfruje plik do sejfu. Zwraca (fid, czy_nowy)."""
         with open(sciezka, "rb") as f:
-            dane = f.read()
+            return self.importuj_dane(f.read(), sciezka, postep)
+
+    def importuj_dane(self, dane: bytes, sciezka, postep=lambda opis: None):
+        """Jak importuj_plik, ale treść jest już w pamięci; sciezka to pochodzenie albo sama nazwa pliku."""
         h = sha256(dane)
         for fid, p in self.dane["pliki"].items():
             if p.get("sha256") == h and p["rodzaj"] == "oryginal":
@@ -533,14 +592,19 @@ class Silnik:
                 odstep = self._odstep(i.klucz, dzien0)
             mapa[i.tekst] = self._znacznik(i, pid, nowe_tokeny, zakres, odstep)
         for tekst, pid in a.reczne:
+            if tekst in a.wymuszone:
+                mapa.wymuszone.add(tekst.strip())
+                if tekst.strip() in mapa:
+                    continue        # ma już znacznik osoby lub numeru
             klucz = re.sub(r"\s+", " ", tekst.strip()).lower()
             mapa[tekst.strip()] = self._token_id("DANE", klucz, tekst.strip(), pid, nowe_tokeny)
             mapa.wieloznaczne.pop(tekst.strip(), None)
 
         if mapa.wieloznaczne:       # samo nazwisko, którego nie da się przypisać: osobny, neutralny znacznik
             for m in self.regex_mapy(mapa).finditer(a.tekst):
-                if m.group(0) in mapa.wieloznaczne and mapa.rozstrzygnij(m) is None:
-                    mapa.nieustalone[m.group(0)] += 1
+                f = mapa.klucz(m.group(0))
+                if f in mapa.wieloznaczne and mapa.rozstrzygnij(m) is None:
+                    mapa.nieustalone[f] += 1
             for f in mapa.wieloznaczne:
                 i = Identyfikator("NAZWISKO", 0, 0, f, f.lower())
                 mapa.neutralne[f] = mapa[f] = self._znacznik(i, None, nowe_tokeny, a.pacjent or a.fid) \
@@ -549,10 +613,17 @@ class Silnik:
 
     @staticmethod
     def regex_mapy(mapa):
-        if not mapa:
-            return re.compile(r"(?!x)x")
-        alt = "|".join(re.escape(k) for k in sorted(mapa, key=len, reverse=True))
-        return re.compile(r"(?<!\w)(?:" + alt + r")(?!\w)")
+        """Najdłuższe najpierw; warunek „przed” jest wspólny dla grupy, żeby nie sprawdzać go dla każdej wartości."""
+        wymuszone = getattr(mapa, "wymuszone", ())
+        grupy = {"": [], r"(?<![^\W\d_])": [], r"(?<!\d)": [], r"(?<!\w)": [], "wymuszone": []}
+        for k in sorted((k for k in mapa if k.strip()), key=len, reverse=True):
+            if k in wymuszone:
+                grupy["wymuszone"].append(_rdzen(k, r"\s*"))
+            else:
+                przed, po = _granice(splaszcz(k))
+                grupy[przed].append(_rdzen(k) + po)
+        czesci = [("" if g == "wymuszone" else g) + "(?:" + "|".join(w) + ")" for g, w in grupy.items() if w]
+        return re.compile("|".join(czesci) or r"(?!x)x")
 
     def podglad(self, a: Analiza):
         """Tekst dokumentu po ukryciu danych (do okna sprawdzania)."""
@@ -582,8 +653,30 @@ class Silnik:
         for i in a.ids:
             if i.ukryj:
                 szukane.add(i.tekst)
-        szukane |= {re.sub(r"\s+", " ", t.strip()) for t, _pid in a.reczne if t.strip()}
-        return szukane
+        szukane |= {t for t, _pid in a.reczne}
+        return {splaszcz(t) for t in szukane if t.strip()}
+
+    def odznaczone(self, a):
+        """[(opis dla użytkownika, {napisy})] – dane, które użytkownik świadomie zostawił jawne.
+        Napis ukrywany gdzie indziej w tym dokumencie nie jest odznaczony."""
+        ukryte = {splaszcz(i.tekst) for i in a.ids if i.ukryj} | {splaszcz(t) for t, _pid in a.reczne}
+        jawne = []
+        for o, pid in zip(a.osoby, a.pid_osob):
+            r = self.osoba(pid, a) or {}
+            formy = {splaszcz(w[2]) for w in o.wzmianki}
+            for imie, nazwisko, plec in {(o.imie, o.nazwisko, o.plec),
+                                         (r.get("imie"), r.get("nazwisko"), r.get("plec") or o.plec)}:
+                formy |= wszystkie_formy_osoby(imie, nazwisko, plec) if imie or nazwisko else set()
+            if o.ukryj:
+                ukryte |= formy
+            else:
+                jawne.append((o.nazwa, formy))
+        jawne += [(i.tekst, {splaszcz(i.tekst)}) for i in a.ids if not i.ukryj]
+        wynik = {}
+        for opis, formy in jawne:
+            if formy - ukryte:
+                wynik.setdefault(opis, set()).update(formy - ukryte)
+        return list(wynik.items())
 
     def kontrola(self, dane_wyj: bytes, nazwa, a: Analiza):
         """Zwraca listę napisów z danymi osobowymi znalezionych w pliku dla AI."""
@@ -594,6 +687,12 @@ class Silnik:
             tekst = wszystkie_teksty_ods(dane_wyj)
         else:
             tekst = dane_wyj.decode("utf-8", errors="replace")
+        tokeny = self.dane["tokeny"]
+        tekst = RX_ZNACZNIK_W_WYNIKU.sub(
+            lambda m: "[]" if f"[{m[1].replace('_5f_', '_')}]" in tokeny else m[0], tekst).replace("[NAZWISKO]", "[]")
+        jawne = sorted({f for _opis, formy in self.odznaczone(a) for f in formy if f}, key=len, reverse=True)
+        if jawne:       # świadomie odznaczone: użytkownik już o nich zdecydował
+            tekst = re.sub("|".join(map(wzor_wartosci, jawne)), "[]", tekst)
         plaski = re.sub(r"\s+", " ", tekst)
         wycieki = set()
         for m in re.finditer(r"(?<!\d)\d{11}(?!\d)", tekst):
@@ -601,7 +700,7 @@ class Silnik:
                 wycieki.add(m.group())
         pidy = {a.pid_osob[k] for k, o in enumerate(a.osoby) if o.ukryj}
         for s in self._znane_wartosci(pidy, a):
-            if re.search(r"(?<!\w)" + re.escape(s) + r"(?!\w)", plaski):
+            if re.search(wzor_wartosci(s), plaski):
                 wycieki.add(s)
         return sorted(wycieki)
 
@@ -618,25 +717,55 @@ class Silnik:
         """Obrazy i osadzone pliki, które weszłyby do wersji dla AI, a których program nie sprawdza."""
         return D.obiekty_w_pliku(self._dane_dla_ai(fid)[0], self.dane["pliki"][fid]["nazwa"])
 
+    def bez_grafik_czysty(self, fid):
+        """Czy po usunięciu grafik w dokumencie nie zostanie nic, czego program nie sprawdza."""
+        from .grafiki import usun_grafiki
+        nazwa = self.dane["pliki"][fid]["nazwa"]
+        return not D.obiekty_w_pliku(usun_grafiki(self.z_sejfu(fid), nazwa)[0], nazwa)
+
     def zatwierdz(self, a: Analiza, pomin=False, zgoda_obiekty=False, do_przejrzenia=False):
         """Zapisuje osoby/znaczniki w rejestrze i tworzy plik w folderze dla AI.
         Zwraca (status, ścieżka_lub_None, lista_wycieków). Dokument z obrazami lub obiektami bez
         zgoda_obiekty=True dostaje status „do_decyzji” (lista = obiekty) i nie powstaje.
-        do_przejrzenia=True: plik trafia do folderu nieprzejrzanych zamiast do folderu dla AI."""
+        do_przejrzenia=True: plik trafia do folderu nieprzejrzanych zamiast do folderu dla AI.
+        Odmowa („wyciek”, „do_decyzji”) i błąd zostawiają powód w uwagi_partii."""
         p = self.dane["pliki"][a.fid]
         if p.get("dla_ai") and os.path.exists(self.sciezka_wyniku(p)):
             os.remove(self.sciezka_wyniku(p))
-        for klucz in ("usuniete_grafiki", "do_przejrzenia", "uwagi_partii"):
-            p.pop(klucz, None)
-        if pomin:
-            p.update(status="pominiety", dla_ai=None)
+        # odmowa niczego nie zmienia w rejestrze ani w analizie: po poprawce można zapisać jeszcze raz
+        rejestr = {k: {x: dict(y) for x, y in self.dane[k].items()} for k in ("osoby", "tokeny")}
+        rejestr["licznik_n"], nowe = self.dane["licznik_n"], a.nowe
+        a.nowe = copy.deepcopy(nowe)
+        st, lista = None, []
+        try:
+            if pomin:
+                st, wzgl = "pominiety", None
+                p["dla_ai"] = None
+            else:
+                st, wzgl, lista = self._zapisz_wersje(a, p, zgoda_obiekty, do_przejrzenia)
+        except Exception as e:
+            p["uwagi_partii"] = [f"Błąd przy zapisie: {e}", *a.uwagi]
+            raise
+        finally:
+            for klucz in ("usuniete_grafiki", "do_przejrzenia") if st != "gotowy" else ():
+                p.pop(klucz, None)
+            if st in ("gotowy", "pominiety"):
+                p.pop("uwagi_partii", None)
+            else:
+                self.dane.update(rejestr)
+                p.update(dla_ai=None, osoba=a.pacjent if a.pacjent in self.dane["osoby"] else None)
+                if st:
+                    p["uwagi_partii"] = [POWODY_ODMOWY[st] + ", ".join(lista), *a.uwagi]
+            if st != "gotowy":
+                a.nowe = nowe
+            p["status"] = st or "nowy"
             self.zapisz()
-            return "pominiety", None, []
+        return st, wzgl, lista
+
+    def _zapisz_wersje(self, a, p, zgoda_obiekty, do_przejrzenia):
         dane, grafik = self._dane_dla_ai(a.fid)
         lista = [] if zgoda_obiekty else D.obiekty_w_pliku(dane, p["nazwa"])
         if lista:
-            p.update(status="do_decyzji", dla_ai=None)
-            self.zapisz()
             return "do_decyzji", None, lista
         # 1) nowe osoby do rejestru + zapamiętane formy
         dzien0 = self._dzien0(a)
@@ -696,6 +825,9 @@ class Silnik:
             rx = self.regex_mapy(mapa)
             wyj, _licz, _ = D.zamien_plik(dane, p["nazwa"], rx, mapa.zamien, czysc=True)
             wycieki = self.kontrola(wyj, p["nazwa"], a)
+        if a.wymuszone.intersection(wycieki):
+            wyj = self._ukryj_na_sile(dane, p["nazwa"], mapa, wycieki)
+            wycieki = self.kontrola(wyj, p["nazwa"], a)
         rob = os.path.splitext(p["nazwa"])[1].lower()
         fmt = p.get("format") or rob
         if not wycieki and fmt != rob:
@@ -704,20 +836,32 @@ class Silnik:
             wyj = konwertuj(wyj, rob, fmt)
             wycieki = self.kontrola(konwertuj(wyj, fmt, rob), p["nazwa"], a)
         if wycieki:
-            p.update(status="wyciek", dla_ai=None, osoba=a.pacjent)
-            self.zapisz()
             return "wyciek", None, wycieki
         # 4) zapis pliku dla AI: folder na osobę, nazwa pliku neutralna
         pod, rdzen = self._miejsce_wyniku(a)
         kat = self.kat_przegladu if do_przejrzenia else self.kat_ai
         wzgl = self._wolna_nazwa(pod, rdzen, fmt, (self.kat_ai, self.kat_przegladu))
-        os.makedirs(os.path.join(kat, pod), exist_ok=True)
-        with open(os.path.join(kat, wzgl), "wb") as f:
-            f.write(wyj)
-        p.update(status="gotowy", dla_ai=wzgl, osoba=a.pacjent, usuniete_grafiki=grafik,
-                 do_przejrzenia=do_przejrzenia)
-        self.zapisz()
+        self._zapisz_wynik(os.path.join(kat, wzgl), wyj)
+        p.update(dla_ai=wzgl, osoba=a.pacjent, usuniete_grafiki=grafik, do_przejrzenia=do_przejrzenia)
         return "gotowy", wzgl, []
+
+    def _zapisz_wynik(self, sciezka, dane):
+        os.makedirs(os.path.dirname(sciezka), exist_ok=True)
+        with open(sciezka, "wb") as f:
+            f.write(dane)
+
+    def _ukryj_na_sile(self, dane, nazwa, mapa, wycieki):
+        """Wartość rozbita na sąsiednie akapity lub komórki albo stojąca poza tekstem (nazwa stylu, wykres):
+        ukrywane są też jej pojedyncze wyrazy, a na końcu każde miejsce w plikach XML dokumentu."""
+        wzory = []
+        for w in wycieki:
+            wzory.append(_rdzen(w, r"\s*") if " " in w else wzor_wartosci(w))      # identyfikator stylu nie ma spacji
+            for wyraz in w.split() if " " in w else ():
+                if len(wyraz) >= 3 and not re.fullmatch(r"\d{1,4}", wyraz):
+                    mapa.setdefault(wyraz, mapa.get(w, "[DANE]"))
+                    wzory.append(wzor_wartosci(wyraz))
+        wyj = D.zamien_plik(dane, nazwa, self.regex_mapy(mapa), mapa.zamien, czysc=True)[0]
+        return D.wymaz_wszedzie(wyj, nazwa, re.compile("|".join(wzory)))
 
     # ================= wyniki przejrzane i nieprzejrzane =================
     def sciezka_wyniku(self, p):
@@ -819,42 +963,15 @@ class Silnik:
         nazwa = os.path.basename(sciezka)
         with open(sciezka, "rb") as f:
             dane = f.read()
-        # format wejściowy = wyjściowy: ustalamy format ORYGINAŁU, z którego powstała wersja dla AI
-        from .konwersja import konwertuj, mozna_konwertowac, ROBOCZY, BladKonwersji
-        ext_ai = os.path.splitext(nazwa)[1].lower()
-        ext_rob = ROBOCZY.get(ext_ai, ext_ai)
-        if ext_rob != ext_ai:
-            dane = konwertuj(dane, ext_ai, ext_rob)   # .doc/.xlsx od AI -> .docx/.ods do edycji
-        uwaga_formatu = None
         orig = self._oryginal_dla_odpowiedzi(sciezka)
-        cel = ext_ai
-        if orig:
-            cel = orig.get("format") or os.path.splitext(orig["nazwa"])[1].lower()
-        # w .xlsx żółte tło komórki przeżywa konwersję (podświetlenie tekstu w komórce nie)
-        wyj, licz, nieznane, pacjenci = self.przywroc_dane(dane, os.path.splitext(nazwa)[0] + ext_rob,
-                                                           tlo_komorki=(cel == ".xlsx"),
-                                                           nazwiska=orig and orig.get("nazwiska"))
-        ext_cel = ext_rob
-        if cel != ext_rob:
-            try:
-                if not mozna_konwertowac(ext_rob, cel):
-                    raise BladKonwersji(f"Nie umiem zamienić {ext_ai} na {cel}.")
-                wyj = konwertuj(wyj, ext_rob, cel)
-                ext_cel = cel
-            except BladKonwersji as e:
-                if not orig:
-                    raise
-                uwaga_formatu = f"zostaje {ext_rob} zamiast {cel}: {e}"
-        nazwa = os.path.splitext(nazwa)[0] + ext_cel
+        wyj, nazwa, nowa_nazwa, licz, nieznane, pacjenci, uwaga_formatu = self.odtworz(dane, nazwa, orig)
+        ext_cel = os.path.splitext(nazwa)[1]
         pid = None
         m = re.search(r"PACJENT_(\d{4,5})", os.path.relpath(sciezka, self.kat_od_ai))
         if m and m.group(1) in self.dane["osoby"]:
             pid = m.group(1)
         elif pacjenci:
             pid = pacjenci.most_common(1)[0][0]
-        nowa_nazwa = RX_TOKEN.sub(lambda mm: (self.dane["tokeny"].get("[" + mm.group(1).upper() + "]") or
-                                              {"wartosc": mm.group(0)})["wartosc"], nazwa)
-        nowa_nazwa = bezpieczna_nazwa(nowa_nazwa)
         oryginal = orig["nazwa"] if orig else None
         fid = self.do_sejfu(wyj)
         self.dane["pliki"][fid] = {"rodzaj": "gotowy", "nazwa": nowa_nazwa, "zrodlo": None, "sha256": sha256(wyj),
@@ -874,6 +991,39 @@ class Silnik:
         return {"fid": fid, "nazwa": nowa_nazwa, "oryginal": oryginal, "zamian": licz, "nieznane": nieznane, "pacjent": pid,
                 "przeniesiony": docel,
                 "format": ext_cel, "uwaga_formatu": uwaga_formatu}
+
+    def odtworz(self, dane, nazwa, orig):
+        """Treść od AI -> dokument z danymi w formacie oryginału (orig = jego wpis albo None). Nic nie zapisuje.
+        Zwraca (bajty, nazwa z rozszerzeniem wyniku, nazwa z danymi, liczba zamian, nieznane, pacjenci, uwaga o formacie)."""
+        # format wejściowy = wyjściowy: ustalamy format ORYGINAŁU, z którego powstała wersja dla AI
+        from .konwersja import konwertuj, mozna_konwertowac, ROBOCZY, BladKonwersji
+        ext_ai = os.path.splitext(nazwa)[1].lower()
+        ext_rob = ROBOCZY.get(ext_ai, ext_ai)
+        if ext_rob != ext_ai:
+            dane = konwertuj(dane, ext_ai, ext_rob)   # .doc/.xlsx od AI -> .docx/.ods do edycji
+        uwaga_formatu = None
+        cel = ext_ai
+        if orig:
+            cel = orig.get("format") or os.path.splitext(orig["nazwa"])[1].lower()
+        # w .xlsx żółte tło komórki przeżywa konwersję (podświetlenie tekstu w komórce nie)
+        wyj, licz, nieznane, pacjenci = self.przywroc_dane(dane, os.path.splitext(nazwa)[0] + ext_rob,
+                                                           tlo_komorki=(cel == ".xlsx"),
+                                                           nazwiska=orig and orig.get("nazwiska"))
+        ext_cel = ext_rob
+        if cel != ext_rob:
+            try:
+                if not mozna_konwertowac(ext_rob, cel):
+                    raise BladKonwersji(f"Nie umiem zamienić {ext_ai} na {cel}.")
+                wyj = konwertuj(wyj, ext_rob, cel)
+                ext_cel = cel
+            except BladKonwersji as e:
+                if not orig:
+                    raise
+                uwaga_formatu = f"zostaje {ext_rob} zamiast {cel}: {e}"
+        nazwa = os.path.splitext(nazwa)[0] + ext_cel
+        nowa_nazwa = RX_TOKEN.sub(lambda mm: (self.dane["tokeny"].get("[" + mm.group(1).upper() + "]") or
+                                              {"wartosc": mm.group(0)})["wartosc"], nazwa)
+        return wyj, nazwa, bezpieczna_nazwa(nowa_nazwa), licz, nieznane, pacjenci, uwaga_formatu
 
     def _oryginal_dla_odpowiedzi(self, sciezka):
         """Wpis oryginału, z którego powstała wersja dla AI odpowiadająca temu plikowi od AI

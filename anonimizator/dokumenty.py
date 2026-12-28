@@ -395,6 +395,40 @@ def zamien_plik(dane: bytes, nazwa: str, regex, funkcja, zaznacz=False, czysc=Fa
     return nowy.encode("utf-8"), licz, nowy
 
 
+def wymaz_wszedzie(dane: bytes, nazwa: str, regex, zamiennik="ukryte") -> bytes:
+    """Ostatnia deska ratunku: wartość znika z każdego tekstu i atrybutu XML w .docx/.ods (bez relacji i spisu części)."""
+    if not nazwa.lower().endswith((".docx", ".ods")):
+        return dane
+    wyj = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(dane)) as z, zipfile.ZipFile(wyj, "w", zipfile.ZIP_DEFLATED) as zo:
+        for info in z.infolist():
+            tresc = z.read(info)
+            if info.filename.endswith(".xml") and info.filename not in ("[Content_Types].xml", "META-INF/manifest.xml"):
+                root = etree.fromstring(tresc, etree.XMLParser(resolve_entities=False, huge_tree=True))
+                zmian = 0
+                for el in root.iter(etree.Element):
+                    for pole in ("text", "tail"):
+                        nowy, n = regex.subn(zamiennik, getattr(el, pole) or "")
+                        if n:
+                            setattr(el, pole, nowy)
+                            zmian += n
+                    for k, v in el.attrib.items():
+                        nowy, n = regex.subn(zamiennik, v)
+                        if n:
+                            el.set(k, nowy)
+                            zmian += n
+                if zmian:
+                    tresc = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+            zo.writestr(info, tresc)
+    return wyj.getvalue()
+
+
+# znaczniki dzielące akapit na kawałki: tekst po obu stronach to jeden ciąg, tak jak przy ukrywaniu
+_KAWALKI = re.compile(r"</?(?:w:(?:r|t|rPr|proofErr|bookmarkStart|bookmarkEnd|hyperlink|smartTag|sdt|sdtContent|lastRenderedPageBreak|"
+                      r"noProof|lang|b|bCs|i|iCs|u|strike|color|sz|szCs|rFonts|rStyle|highlight|shd|vertAlign|spacing|kern|"
+                      r"position|w|caps|smallCaps)|a:(?:r|t|rPr))(?:\s[^<>]*)?/?>")
+
+
 # atrybuty techniczne: nazwy czcionek i stylów Worda („Times New Roman”) to nie dane osobowe
 _BEZ_ATRYBUTOW = {"rFonts", "font", "lsdException", "latin", "ea", "cs", "sym", "pStyle", "rStyle", "tblStyle", "basedOn",
                   "next", "link", "lang", "altName"}
@@ -411,7 +445,9 @@ def _wartosci_atrybutow(xml: bytes) -> str:
         if not n or n in _BEZ_ATRYBUTOW or (n in ("name", "style") and el.getparent() is not None and not any(
                 e.get(qn("w:customStyle")) for e in (el, el.getparent()))):
             continue
-        for v in el.attrib.values():
+        for a, v in el.attrib.items():
+            if n.startswith("rsid") or etree.QName(a).localname.startswith(("rsid", "paraId", "textId")):
+                continue        # losowe numery edycji Worda
             wynik.append(v)
             if "%" in v:
                 wynik.append(unquote(v))
@@ -428,7 +464,7 @@ def wszystkie_teksty_docx(dane: bytes) -> str:
             if n.endswith((".xml", ".rels")):
                 surowe = z.read(n)
                 xml = surowe.decode("utf-8", errors="replace")
-                wynik.append(unescape(re.sub(r"<[^>]+>", " ", xml)))
+                wynik.append(unescape(re.sub(r"<[^>]+>", " ", _KAWALKI.sub("", xml))))
                 wynik.append(unescape(re.sub(r"<[^>]+>", "", xml)))
                 if "/theme/" not in n:
                     wynik.append(_wartosci_atrybutow(surowe))

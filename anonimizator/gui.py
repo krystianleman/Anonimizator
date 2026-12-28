@@ -3,18 +3,21 @@
 
 import json
 import os
+import queue
+import re
+import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
-from . import tymczasowe, warstwy
+from . import praca, proces_modeli, tymczasowe
 from . import WERSJA
 from .reset import Reset, odloz_sejf, opis_czasu
 from .tryby import SilnikBezSejfu, SilnikAnonimowy, FOLDER_ANON
 from .przeglad import OknoPrzegladu, dopisz_do_listy, wiersze
 from .krypto import (BledneHaslo, dyski_wymienne, klucz_na_kod, kod_na_klucz, wczytaj_klucz,
                      zapisz_klucz_na_pendrive, znajdz_pendrive_z_kluczem, PLIK_KLUCZA)
-from .silnik import Silnik, ZDANIE_DLA_AI, BEZ_PACJENTA, PRZETWORZONE, FOLDER_PRZEGLAD
+from .silnik import POWODY_ODMOWY, Silnik, ZDANIE_DLA_AI, BEZ_PACJENTA, PRZETWORZONE, FOLDER_PRZEGLAD
 
 USTAWIENIA = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Anonimizator", "ustawienia.json")
 BLOKADA_MIN = 10
@@ -22,6 +25,7 @@ MIN_HASLO = 12
 
 CZERWONY_TLO, CZERWONY = "#fdecea", "#b71c1c"
 ZIELONY_TLO, ZIELONY = "#e8f5e9", "#1b5e20"
+RX_W_PODGLADZIE = re.compile(r"\[[A-Z_]+_N?\d{1,5}(?:_\d+)?(?:[+-]\d+[dm])?(?::\w+)?\]")
 FONT = ("Segoe UI", 10)
 FONT_B = ("Segoe UI", 10, "bold")
 FONT_DUZY = ("Segoe UI", 13, "bold")
@@ -157,15 +161,44 @@ class OknoHasla(tk.Toplevel):
 
 
 class OknoSprawdzania(tk.Toplevel):
-    """Lista wykrytych danych do zatwierdzenia + podgląd tekstu dla AI."""
+    """Lista wykrytych danych do zatwierdzenia + podgląd tekstu dla AI.
 
-    def __init__(self, rodzic, silnik: Silnik, analiza, nr, razem):
+    zapis(pomin, bez_grafik, okno) -> (status, ścieżka, lista) robi właściwy zapis (w tle). Okno zamyka się dopiero po udanym
+    zapisie; po odmowie zostaje z poprawkami użytkownika i pokazuje, co przeszkadza.
+    odmowa: (status, lista) zapisu, który nie udał się jeszcze przed otwarciem okna."""
+
+    def __init__(self, rodzic, silnik: Silnik, analiza, nr, razem, zapis, odmowa=None):
         super().__init__(rodzic)
-        self.s, self.a = silnik, analiza
+        self.s, self.a, self.zapis = silnik, analiza, zapis
         self.decyzja = "przerwij"
+        self.wynik = None               # ostatni wynik zapisu: (status, ścieżka, lista)
+        self.zapisuje = False
+        self.potwierdzone = set()       # odznaczone dane, o które program już zapytał
+        self.do_ukrycia = []
         self.title(f"Sprawdź dokument ({nr}/{razem}): {analiza.nazwa}")
         self.geometry("1150x680")
+        self.minsize(900, 480)
         self._kopia = (list(analiza.pid_osob), dict(analiza.nowe), analiza.pacjent)
+
+        # przyciski i komunikat o odmowie pakowane przed resztą: przy małym oknie kurczy się lista, nie one
+        dol = tk.Frame(self)
+        dol.pack(side="bottom", fill="x", padx=10, pady=10)
+        self.przyciski = [
+            tk.Button(dol, text="➕ Dodaj tekst do ukrycia…", font=FONT, command=self.dodaj),
+            tk.Button(dol, text="Przerwij import" if razem > 1 else "Zamknij bez zapisu", font=FONT,
+                      command=lambda: self.zamknij("przerwij")),
+            tk.Button(dol, text="Pomiń ten dokument", font=FONT, command=lambda: self.zamknij("pomin")),
+            tk.Button(dol, text="✔ Zapisz wersję dla AI", font=FONT_B, bg=ZIELONY_TLO,
+                      command=lambda: self.zamknij("zapisz"))]
+        self.przyciski[0].pack(side="left")
+        for w in self.przyciski[1:]:
+            w.pack(side="right", padx=(6, 0))
+        self.stan_zapisu = tk.Label(dol, font=FONT_B, fg="#555")
+        self.stan_zapisu.pack(side="left", padx=12)
+
+        self.ramka_odmowy = tk.Frame(self, bg=CZERWONY_TLO, highlightbackground=CZERWONY, highlightthickness=1)
+        self.btn_ukryj = tk.Button(self.ramka_odmowy, font=FONT_B, command=self.napraw)
+        self.tresc_odmowy = self._przewijany(self.ramka_odmowy, CZERWONY_TLO, CZERWONY)
 
         gora = tk.Frame(self)
         gora.pack(fill="x", padx=10, pady=8)
@@ -189,8 +222,10 @@ class OknoSprawdzania(tk.Toplevel):
             self.cb.pack(side="left", padx=8)
         self.cb.bind("<<ComboboxSelected>>", self.zmiana_pacjenta)
         if analiza.uwagi:
-            tk.Label(self, text="⚠ " + "  ".join(analiza.uwagi), fg="#e65100", font=FONT_B,
-                     wraplength=1100, justify="left").pack(fill="x", padx=10)
+            ramka = tk.Frame(self)
+            ramka.pack(fill="x", padx=10)
+            self.uwagi = self._przewijany(ramka, self.cget("bg"), "#b23c00")
+            self._wpisz(self.uwagi, "\n".join("⚠ " + u for u in analiza.uwagi))
 
         srodek = tk.PanedWindow(self, orient="horizontal", sashwidth=6)
         srodek.pack(fill="both", expand=True, padx=10, pady=6)
@@ -201,11 +236,11 @@ class OknoSprawdzania(tk.Toplevel):
                         ("tok", "Znacznik dla AI", 160)):
             self.drzewo.heading(k, text=t)
             self.drzewo.column(k, width=w, anchor="w")
+        tk.Label(lewa, text="Podwójne kliknięcie osoby = popraw imię i nazwisko (forma podstawowa).",
+                 font=("Segoe UI", 9), fg="#555").pack(side="bottom", anchor="w", padx=4)
         self.drzewo.pack(fill="both", expand=True, padx=4, pady=4)
         self.drzewo.bind("<ButtonRelease-1>", self.przelacz)
         self.drzewo.bind("<Double-1>", self.popraw_osobe)
-        tk.Label(lewa, text="Podwójne kliknięcie osoby = popraw imię i nazwisko (forma podstawowa).",
-                 font=("Segoe UI", 9), fg="#555").pack(anchor="w", padx=4)
         srodek.add(lewa, width=560)
         prawa = tk.LabelFrame(srodek, text=" Podgląd: tak zobaczy to AI ", font=FONT_B, fg=ZIELONY)
         self.podglad = tk.Text(prawa, wrap="word", font=("Consolas", 10), bg=ZIELONY_TLO)
@@ -213,23 +248,119 @@ class OknoSprawdzania(tk.Toplevel):
         self.podglad.tag_config("tok", foreground=ZIELONY, font=("Consolas", 10, "bold"))
         srodek.add(prawa)
 
-        dol = tk.Frame(self)
-        dol.pack(fill="x", padx=10, pady=10)
-        tk.Button(dol, text="➕ Dodaj tekst do ukrycia…", font=FONT, command=self.dodaj).pack(side="left")
-        tk.Button(dol, text="Przerwij import", font=FONT, command=lambda: self.zamknij("przerwij")).pack(side="right")
-        tk.Button(dol, text="Pomiń ten dokument", font=FONT, command=lambda: self.zamknij("pomin")).pack(
-            side="right", padx=6)
-        tk.Button(dol, text="✔ Zapisz wersję dla AI", font=FONT_B, bg=ZIELONY_TLO,
-                  command=lambda: self.zamknij("zapisz")).pack(side="right", padx=6)
         self.odswiez()
+        if odmowa:
+            self.pokaz_odmowe(*odmowa)
         self.protocol("WM_DELETE_WINDOW", lambda: self.zamknij("przerwij"))
         self.transient(rodzic)
-        self.grab_set()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
         rodzic.wait_window(self)
 
+    @staticmethod
+    def _przewijany(ramka, tlo, kolor):
+        """Krótki tekst z paskiem przewijania; najwyżej 4 wiersze."""
+        t = tk.Text(ramka, height=1, wrap="word", font=FONT_B, bg=tlo, fg=kolor, relief="flat", state="disabled")
+        pasek = ttk.Scrollbar(ramka, command=t.yview)
+        t.config(yscrollcommand=pasek.set)
+        pasek.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True, padx=4, pady=2)
+        return t
+
+    def _wpisz(self, t, tekst):
+        t.config(state="normal")
+        t.delete("1.0", "end")
+        t.insert("1.0", tekst)
+        wierszy = sum(1 + len(w) // 130 for w in tekst.split("\n"))
+        t.config(state="disabled", height=min(4, wierszy))
+
+    # ---------------- zapis ----------------
     def zamknij(self, decyzja):
+        if self.zapisuje:
+            return
+        if decyzja == "zapisz" and not self._pytanie_o_odznaczone():
+            return
+        if decyzja in ("zapisz", "pomin"):
+            self._zapisz(decyzja)
+            return
         self.decyzja = decyzja
         self.destroy()
+
+    def _pytanie_o_odznaczone(self):
+        """Dane zostawione świadomie: jedno pytanie, z nazwy. Nowe pytanie tylko o nowo odznaczone."""
+        jawne = [opis for opis, _formy in self.s.odznaczone(self.a)]
+        if set(jawne) <= self.potwierdzone:
+            return True
+        if not messagebox.askyesno(
+                "Dane zostaną jawne", "Te dane są odznaczone, więc AI je zobaczy:\n\n• " + "\n• ".join(jawne[:15])
+                + (f"\n…i jeszcze {len(jawne) - 15}" if len(jawne) > 15 else "")
+                + "\n\nZapisać mimo to?", icon="warning", default="no", parent=self):
+            return False
+        self.potwierdzone |= set(jawne)
+        return True
+
+    def _zapisz(self, decyzja, bez_grafik=False):
+        self._zajete(True)
+        try:
+            self.wynik = self.zapis(decyzja == "pomin", bez_grafik, self)
+        except Exception as e:
+            self.wynik = ("blad", None, [str(e)])
+        finally:
+            if self.winfo_exists():
+                self._zajete(False)
+        if not self.winfo_exists():
+            return
+        if self.wynik[0] in ("gotowy", "pominiety"):
+            self.decyzja = decyzja
+            self.destroy()
+        else:
+            self.pokaz_odmowe(self.wynik[0], self.wynik[2])
+
+    def _zajete(self, tak):
+        self.zapisuje = tak
+        for w in (*self.przyciski, self.btn_ukryj):
+            w.config(state="disabled" if tak else "normal")
+        self.cb.config(state="disabled" if tak else "readonly")
+        self.stan_zapisu.config(text="Zapisuję i sprawdzam…" if tak else "")
+
+    def pokaz_odmowe(self, status, lista):
+        """Co przeszkodziło w zapisie i co można z tym zrobić bez wychodzenia z okna."""
+        self.wynik = self.wynik or (status, None, lista)
+        self.do_ukrycia, przycisk = [], None
+        if status == "wyciek":
+            nadal = [x for x in lista if x in self.a.wymuszone]
+            if len(nadal) < len(lista):
+                self.do_ukrycia, przycisk = list(lista), "Ukryj to i zapisz"
+            tekst = "NIE zapisano – w wyniku zostały dane:\n" + "\n".join("• " + x for x in lista)
+            if nadal:
+                tekst += ("\nTych danych nie da się ukryć automatycznie (np. nazwa pliku wstawionego do dokumentu): "
+                          + ", ".join(nadal) + ". Usuń je w oryginale i zaimportuj go ponownie.")
+        elif status == "do_decyzji":
+            tekst = ("NIE zapisano – program nie sprawdza obrazów i osadzonych plików:\n" + "\n".join("• " + x for x in lista)
+                     + "\nKliknij „Zapisz wersję dla AI” i potwierdź, że nie ma na nich danych.")
+            if self.s.bez_grafik_czysty(self.a.fid):
+                przycisk = "Usuń obrazy i zapisz"
+        else:
+            tekst = ("NIE zapisano – błąd: " + " ".join(lista)
+                     + "\nTwoje poprawki zostają. Usuń przyczynę (np. zamknij plik w Wordzie) i kliknij „Zapisz wersję dla AI”.")
+        self._wpisz(self.tresc_odmowy, tekst)
+        self.btn_ukryj.pack_forget()
+        if przycisk:
+            self.btn_ukryj.config(text=przycisk)
+            self.btn_ukryj.pack(side="right", padx=8, pady=6, before=self.tresc_odmowy)
+        self.ramka_odmowy.pack(side="bottom", fill="x", padx=10, after=self.przyciski[0].master)
+
+    def napraw(self):
+        """„Ukryj to i zapisz” albo „Usuń obrazy i zapisz”."""
+        if self.zapisuje:
+            return
+        if self.do_ukrycia:
+            self.a.wymus(self.do_ukrycia)
+            self.odswiez()
+        if self._pytanie_o_odznaczone():
+            self._zapisz("zapisz", bez_grafik=not self.do_ukrycia)
 
     def zmiana_pacjenta(self, _e=None):
         wybor = self.opcje[self.cb.current()][1]
@@ -259,35 +390,35 @@ class OknoSprawdzania(tk.Toplevel):
         self.podglad.config(state="normal")
         self.podglad.delete("1.0", "end")
         self.podglad.insert("1.0", tekst)
-        start = "1.0"
-        while True:
-            pos = self.podglad.search(r"\[[A-Z_]+_(N?\d{1,5})(_\d+)?([+-]\d+[dm])?(:\w+)?\]", start, stopindex="end", regexp=True,
-                                      count=(licz := tk.IntVar()))
-            if not pos:
-                break
-            koniec = f"{pos}+{licz.get()}c"
-            self.podglad.tag_add("tok", pos, koniec)
-            start = koniec
+        for nr, wiersz in enumerate(tekst.split("\n"), 1):
+            for m in RX_W_PODGLADZIE.finditer(wiersz):
+                self.podglad.tag_add("tok", f"{nr}.{m.start()}", f"{nr}.{m.end()}")
         self.podglad.config(state="disabled")
 
     def przelacz(self, e):
-        if self.drzewo.identify_region(e.x, e.y) != "cell":
+        if self.zapisuje or self.drzewo.identify_region(e.x, e.y) != "cell":
             return
         iid = self.drzewo.identify_row(e.y)
         if not iid:
             return
+        self.przelacz_wiersz(iid)
+
+    def przelacz_wiersz(self, iid):
         k = int(iid[1:])
         if iid[0] == "o":
             self.a.osoby[k].ukryj = not self.a.osoby[k].ukryj
         elif iid[0] == "i":
-            self.a.ids[k].ukryj = not self.a.ids[k].ukryj
+            nowy = not self.a.ids[k].ukryj
+            for i in self.a.ids:        # ukrywanie działa na tekst, więc wszystkie jego wystąpienia idą razem
+                if i.tekst == self.a.ids[k].tekst:
+                    i.ukryj = nowy
         elif iid[0] == "r":
-            self.a.reczne.pop(k)
+            self.a.wymuszone.discard(self.a.reczne.pop(k)[0])
         self.odswiez()
 
     def popraw_osobe(self, e):
         iid = self.drzewo.identify_row(e.y)
-        if not iid or iid[0] != "o":
+        if self.zapisuje or not iid or iid[0] != "o":
             return
         k = int(iid[1:])
         o = self.a.osoby[k]
@@ -334,7 +465,10 @@ class Aplikacja(tk.Tk):
             self.bind_all(zd, self._aktywnosc, add="+")
         self.after(30000, self._pilnuj_blokady)
         self.ust_otwarte = False
-        self.partia_trwa = self.stop_partii = False
+        self.partia_trwa = False         # od wyboru plików do podsumowania (także gdy czeka okno sprawdzania)
+        self.w_tle = False               # wątek roboczy właśnie liczy: nie wolno blokować sejfu ani zamykać programu
+        self.stop = threading.Event()
+        self.komunikaty = queue.SimpleQueue()   # z wątku roboczego do dziennika
         self.nieodczytane = []           # [(ścieżka, błąd)] plików, których nie dało się otworzyć
         self.przeglad = None             # okno „Do przejrzenia”
         self.after(10000, self._pilnuj_ustawien)
@@ -819,7 +953,7 @@ class Aplikacja(tk.Tk):
         self.log_txt.insert("end", time.strftime("%H:%M:%S  ") + tekst + "\n", tag)
         self.log_txt.see("end")
         self.log_txt.config(state="disabled")
-        self.update()
+        self.update_idletasks()
 
     def odswiez(self):
         if self.drz_l is not None:
@@ -885,42 +1019,146 @@ class Aplikacja(tk.Tk):
         if iid:
             os.startfile(iid.split("|", 1)[1])
 
+    # ---------------- praca w tle ----------------
+    def _w_tle(self, funkcja, *args):
+        """Liczy w wątku roboczym, a okno w tym czasie żyje. Zwraca wynik albo rzuca wyjątek jak zwykłe wywołanie.
+        Funkcja nie może dotykać okien ani zmiennych tkinter; komunikaty przekazuje przez self.komunikaty.put."""
+        self.w_tle = True
+        try:
+            zadanie = praca.Zadanie(proces_modeli.w_uzyciu()(funkcja), args, self.stop)
+            if zadanie.trwa(0.02):
+                # sama nazwa zmiennej Tcl: obiekt tk.Variable mógłby zostać zwolniony przez wątek roboczy
+                def pilnuj():
+                    self._odbierz_komunikaty()
+                    if zadanie.trwa():
+                        self.after(30, pilnuj)
+                    else:
+                        self.setvar("koniec_pracy_w_tle", "1")
+                self.after(30, pilnuj)
+                self.wait_variable("koniec_pracy_w_tle")
+            self._odbierz_komunikaty()
+            self.update()
+            return zadanie.wynik()
+        finally:
+            self.w_tle = False
+
+    def _odbierz_komunikaty(self):
+        while not self.komunikaty.empty():
+            opis = self.komunikaty.get()
+            self.log("   " + opis)
+            if self.partia_trwa and self.okno_partii.winfo_exists():
+                self.szczegol_partii.config(text=opis[:90])
+        if self.partia_trwa and self.stop.is_set() and self.okno_partii.winfo_exists():
+            self.opis_partii.config(text="Zatrzymuję…")
+
+    def _start_pracy(self, tytul, ile=1):
+        """Małe okno postępu; na czas pracy reszta programu nie przyjmuje kliknięć."""
+        self.partia_trwa = True
+        self.stop.clear()
+        self.config(menu=tk.Menu(self))
+        o = self.okno_partii = tk.Toplevel(self)
+        o.title(tytul)
+        o.resizable(False, False)
+        self.opis_partii = tk.Label(o, text=tytul, font=FONT_B, width=60, anchor="w")
+        self.opis_partii.pack(padx=16, pady=(14, 2))
+        self.szczegol_partii = tk.Label(o, font=FONT, fg="#555", width=66, anchor="w")
+        self.szczegol_partii.pack(padx=16, pady=(0, 6))
+        self.postep = ttk.Progressbar(o, maximum=max(ile, 1), length=460)
+        if ile <= 1:                    # nie ma z czego liczyć postępu: pasek pokazuje tylko, że praca trwa
+            self.postep.config(mode="indeterminate")
+            self.postep.start(15)
+        self.postep.pack(padx=16)
+        tk.Button(o, text="Zatrzymaj", command=self._zatrzymaj_partie).pack(pady=12)
+        o.protocol("WM_DELETE_WINDOW", self._zatrzymaj_partie)
+        o.transient(self)
+        self._pokaz_postep(True)
+
+    def _pokaz_postep(self, tak):
+        """Okno postępu znika na czas pytań i okna sprawdzania."""
+        o = self.okno_partii
+        if not (self.partia_trwa and o.winfo_exists()):
+            return
+        try:
+            if tak:
+                o.deiconify()
+                o.grab_set()
+            else:
+                o.grab_release()
+                o.withdraw()
+        except tk.TclError:
+            pass
+
+    def _postep_partii(self, nr, razem, nazwa):
+        self.opis_partii.config(text=f"Plik {nr} z {razem}: {nazwa[:48]}")
+        self.szczegol_partii.config(text="")
+        if razem > 1:
+            self.postep.config(value=nr - 1)
+
+    def _zatrzymaj_partie(self):
+        """Odczyt skanu przerywa od razu, pozostałe kroki kończą bieżący plik."""
+        self.stop.set()
+
+    def _koniec_pracy(self):
+        self.partia_trwa = False
+        if self.okno_partii.winfo_exists():
+            self.okno_partii.destroy()
+        if self._otwarty():
+            self._menu()
+
+    def _otwarty(self):
+        """False, gdy sejf zablokował się po bezczynności, a na ekranie czekało pytanie."""
+        return bool(self.s and self.s.rej.otwarty)
+
     # ---------------- import ----------------
-    def _zatwierdz(self, a, pomin, hurtem=False):
-        """Zapis wersji dla AI; obrazy i osadzone pliki przechodzą tylko po świadomej zgodzie.
+    def _zatwierdz(self, a, pomin, hurtem=False, bez_grafik=False, okno=None):
+        """Zapis wersji dla AI (w tle); obrazy i osadzone pliki przechodzą tylko po świadomej zgodzie.
         hurtem: bez pytań – plik z obrazami nie powstaje, wynik trafia do nieprzejrzanych."""
-        self.s.usun_grafiki = self.usun_grafiki.get()
-        lista = [] if pomin or hurtem else self.s.obiekty(a.fid)
+        self.s.usun_grafiki = bez_grafik or self.usun_grafiki.get()
+        lista = [] if pomin or hurtem else self._w_tle(self.s.obiekty, a.fid)
         zgoda = bool(lista) and messagebox.askyesno(
             "Obrazy i osadzone pliki",
             f"{a.nazwa}\n\nTego program NIE sprawdza ani nie ukrywa:\n• " + "\n• ".join(lista[:12])
             + (f"\n…i jeszcze {len(lista) - 12}" if len(lista) > 12 else "")
             + "\n\nNa skanie, pieczątce, zdjęciu lub wykresie mogą być dane osobowe. Obejrzyj je w oryginale.\n\n"
               "Tak – sprawdziłem, nie ma na nich danych: zapisz wersję dla AI razem z nimi.\n"
-              "Nie – nie zapisuj (usuń je w Wordzie lub Calcu i zaimportuj plik ponownie).",
-            icon="warning", default="no", parent=self)
-        wynik = self.s.zatwierdz(a, pomin=pomin, zgoda_obiekty=zgoda, do_przejrzenia=hurtem)
+              "Nie – nie zapisuj.",
+            icon="warning", default="no", parent=okno or self)
+        wynik = self._w_tle(self.s.zatwierdz, a, pomin, zgoda, hurtem)
         p = self.s.dane["pliki"][a.fid]
         if p.get("usuniete_grafiki"):
             zrodlo = os.path.basename(p.get("zrodlo") or p["nazwa"])
             self.log(f"   {zrodlo}: usunięto grafik z wersji dla AI: {p['usuniete_grafiki']}")
         return wynik
 
+    def _sprawdz_w_oknie(self, a, nr, razem, odmowa=None):
+        """Okno sprawdzania. Zwraca (decyzja, ostatni wynik zapisu albo None)."""
+        self._pokaz_postep(False)
+        o = OknoSprawdzania(self, self.s, a, nr, razem, lambda pomin, bez_grafik, okno=None: self._zatwierdz(
+            a, pomin, bez_grafik=bez_grafik, okno=okno), odmowa)
+        self._pokaz_postep(True)
+        return o.decyzja, o.wynik
+
     def _zapytaj_o_imiennikow(self, a):
         """Pacjent dopasowany tylko po imieniu i nazwisku: ten sam człowiek czy imiennik?"""
+        if a.pytania:
+            self._pokaz_postep(False)
         for k in a.pytania:
+            if not self._otwarty():
+                return
             pid = a.pid_osob[k]
             if not messagebox.askyesno(
                     "Ten sam pacjent?",
                     f"Dokument: {a.nazwa}\n\n{a.osoby[k].nazwa} jest już w rejestrze jako {self.s.osoba(pid, a)['token']}, "
                     "ale ani PESEL, ani data urodzenia nie potwierdzają, że to ta sama osoba.\n\n"
-                    "Tak – to ten sam pacjent.\nNie – to ktoś inny: dostanie własny znacznik.", parent=self):
+                    "Tak – to ten sam pacjent.\nNie – to ktoś inny: dostanie własny znacznik.", parent=self) and self._otwarty():
                 self.s.rozdziel(a, k)
+        self._pokaz_postep(True)
 
     def importuj(self, zapamietane=False, hurtem=False):
         """hurtem: jeden wybór folderu i cała partia bez okien; na końcu lista „Do przejrzenia”."""
         if self.partia_trwa:
             return
+        proces_modeli.rozgrzej()        # po przerwie wczytują się, gdy użytkownik wybiera folder
         zrodla = list(self.s.dane.get("zrodla", []))
         if not zapamietane:
             nowe = []
@@ -942,96 +1180,18 @@ class Aplikacja(tk.Tk):
             messagebox.showinfo("Import", "Brak zapamiętanych folderów źródłowych.")
             return
         self.log("Szukam plików w: " + "; ".join(zrodla))
-        pliki, inne = self.s.zbierz_pliki(zrodla)
-
-        def postep(opis):       # odczyt skanu trwa: komunikat ma być widoczny przed rozpoczęciem pracy
-            self.log("   " + opis)
-            self.update_idletasks()
-        self.log(f"Znaleziono dokumentów do przetworzenia: {len(pliki)}"
-                 + (f". Pominięte (nieobsługiwany format): " + ", ".join(f"{k} ×{v}" for k, v in inne.items())
-                    if inne else ""))
-        gotowe = pominiete = problemy = juz = z_uwagami = 0
-        partia, zostalo = set(), 0      # fid i ścieżki plików tej partii
-        if hurtem:
-            self._start_partii(len(pliki))
+        self._start_pracy("Pracuję bez okien…" if hurtem else "Przetwarzam dokumenty…", 2)
         try:
-          for nr, sc in enumerate(pliki, 1):
-            if hurtem:
-                if self.stop_partii:
-                    zostalo = len(pliki) - nr + 1
-                    break
-                self._postep_partii(nr, len(pliki), os.path.basename(sc))
-            try:
-                fid, nowy = self.s.importuj_plik(sc, postep)
-            except Exception as e:
-                self.log(f"[{nr}/{len(pliki)}] BŁĄD odczytu {os.path.basename(sc)}: {e}", "blad")
-                problemy += 1
-                self.nieodczytane = [x for x in self.nieodczytane if x[0] != sc] + [(sc, str(e))]
-                partia.add(sc)
-                continue
-            self.nieodczytane = [x for x in self.nieodczytane if x[0] != sc]
-            p = self.s.dane["pliki"][fid]
-            if not nowy and p["status"] in ("gotowy", "pominiety"):
-                juz += 1
-                continue
-            partia.add(fid)
-            wczytano = "Zaszyfrowano do sejfu" if self.tryb == "sejf" else "Wczytano"
-            self.log(f"[{nr}/{len(pliki)}] {wczytano}: {p['nazwa']} – wykrywam dane osobowe…")
-            try:
-                a = self.s.analizuj(fid)
-            except Exception as e:
-                self.log(f"   BŁĄD analizy: {e}", "blad")
-                problemy += 1
-                if hurtem:
-                    self._uwagi_partii(fid, [f"Nie udało się przetworzyć pliku – może być uszkodzony ({e})."])
-                continue
-            decyzja = "zapisz"
-            if hurtem:      # nikt nie odpowiada: decyzje zostają na listę
-                for k in a.pytania:
-                    a.uwagi.append(f"{a.osoby[k].nazwa}: przyjęto, że to ta sama osoba co w rejestrze "
-                                   "(nie potwierdza tego PESEL ani data urodzenia) – sprawdź.")
-            else:
-                self._zapytaj_o_imiennikow(a)
-                if self.tryb == "anon" or self.sprawdzaj.get() or a.uwagi or p["status"] == "wyciek":
-                    decyzja = OknoSprawdzania(self, self.s, a, nr, len(pliki)).decyzja
-            if decyzja == "przerwij":
-                self.log("Import przerwany przez użytkownika. Pozostałe pliki – przy następnym imporcie.", "blad")
-                break
-            try:
-                st, wzgl, wyc = self._zatwierdz(a, decyzja == "pomin", hurtem)
-            except Exception as e:
-                self.log(f"   BŁĄD przy zapisie wersji dla AI ({p['nazwa']}): {e}", "blad")
-                problemy += 1
-                if hurtem:
-                    self._uwagi_partii(fid, [f"Błąd przy zapisie: {e}"] + a.uwagi)
-                continue
-            if hurtem:
-                powod = {"wyciek": "Kontrola szczelności: w wyniku zostały dane: ",
-                         "do_decyzji": "Obrazy lub pliki, których program nie sprawdza: "}.get(st)
-                self._uwagi_partii(fid, ([powod + ", ".join(wyc)] if powod else []) + a.uwagi)
-                z_uwagami += st == "gotowy" and bool(a.uwagi)
-            if st == "gotowy":
-                gotowe += 1
-                self.log(f"   ✔ {'do przejrzenia' if hurtem else 'wersja dla AI'}: {wzgl}", "ok")
-            elif st == "pominiety":
-                pominiete += 1
-                self.log("   pominięto (bez wersji dla AI)")
-            elif st == "do_decyzji":
-                problemy += 1
-                self.log(f"   ⚠ NIE zapisano wersji dla AI – dokument ma niesprawdzone obrazy lub pliki: {', '.join(wyc)}. "
-                         "Usuń je z dokumentu albo zaimportuj go ponownie i potwierdź, że nie ma na nich danych.", "blad")
-            else:
-                problemy += 1
-                self.log(f"   ⚠ NIE zapisano wersji dla AI – w wyniku zostały dane: {', '.join(wyc)}. "
-                         + ("Na liście „Do przejrzenia” kliknij „Sprawdź i popraw”." if hurtem
-                            else "Uruchom anonimizację ponownie i dodaj te teksty do ukrycia." if self.tryb == "anon"
-                            else "Prawy przycisk na dokumencie → „Sprawdź i popraw ukrycie”."), "blad")
+            podsumowanie = self._partia(zrodla, hurtem)
         finally:
-            if hurtem:
-                self._koniec_partii()
+            self._koniec_pracy()
+        if not self._otwarty():         # sejf zablokował się, gdy okno sprawdzania czekało na użytkownika
+            return
+        gotowe, pominiete, problemy, juz, z_uwagami, zostalo, partia = podsumowanie
         self.odswiez()
         self.log(f"Koniec importu: gotowe {gotowe}, pominięte {pominiete}, problemy {problemy}, "
-                 f"{'już wcześniej w sejfie' if self.tryb == 'sejf' else 'już przetworzone'} {juz}.",
+                 f"{'już wcześniej w sejfie' if self.tryb == 'sejf' else 'już przetworzone'} {juz}."
+                 + (f" Zatrzymano – pozostało plików: {zostalo}." if zostalo else ""),
                  "ok" if not problemy else "blad")
         if hurtem:
             try:
@@ -1047,42 +1207,93 @@ class Aplikacja(tk.Tk):
             self.log("Oryginały zostały w folderach źródłowych (kopie są w sejfie). "
                      "Usunąć je możesz w zakładce „Ustawienia” (wymaga hasła).")
 
+    def _partia(self, zrodla, hurtem):
+        """Wszystkie pliki po kolei. Zwraca liczniki do podsumowania i zbiór plików partii."""
+        pliki, inne = self._w_tle(self.s.zbierz_pliki, zrodla)
+        self.postep.config(maximum=max(len(pliki), 1))
+        self.log(f"Znaleziono dokumentów do przetworzenia: {len(pliki)}"
+                 + (f". Pominięte (nieobsługiwany format): " + ", ".join(f"{k} ×{v}" for k, v in inne.items())
+                    if inne else ""))
+        gotowe = pominiete = problemy = juz = z_uwagami = zostalo = 0
+        partia = set()                  # fid i ścieżki plików tej partii
+        for nr, sc in enumerate(pliki, 1):
+            if self.stop.is_set():
+                zostalo = len(pliki) - nr + 1
+                break
+            self._postep_partii(nr, len(pliki), os.path.basename(sc))
+            try:
+                fid, nowy = self._w_tle(self.s.importuj_plik, sc, self.komunikaty.put)
+            except praca.Przerwano:
+                zostalo = len(pliki) - nr + 1
+                self.log(f"[{nr}/{len(pliki)}] Zatrzymano odczyt: {os.path.basename(sc)}")
+                break
+            except Exception as e:
+                self.log(f"[{nr}/{len(pliki)}] BŁĄD odczytu {os.path.basename(sc)}: {e}", "blad")
+                problemy += 1
+                self.nieodczytane = [x for x in self.nieodczytane if x[0] != sc] + [(sc, str(e))]
+                partia.add(sc)
+                continue
+            self.nieodczytane = [x for x in self.nieodczytane if x[0] != sc]
+            p = self.s.dane["pliki"][fid]
+            if not nowy and p["status"] in ("gotowy", "pominiety"):
+                juz += 1
+                continue
+            partia.add(fid)
+            wczytano = "Zaszyfrowano do sejfu" if self.tryb == "sejf" else "Wczytano"
+            self.log(f"[{nr}/{len(pliki)}] {wczytano}: {p['nazwa']} – wykrywam dane osobowe…")
+            self.szczegol_partii.config(text="Wykrywam dane osobowe…")
+            try:
+                a = self._w_tle(self.s.analizuj, fid)
+            except Exception as e:
+                self.log(f"   BŁĄD analizy: {e}", "blad")
+                problemy += 1
+                if hurtem:
+                    self._uwagi_partii(fid, [f"Nie udało się przetworzyć pliku – może być uszkodzony ({e})."])
+                continue
+            decyzja = wynik = None
+            if hurtem:      # nikt nie odpowiada: decyzje zostają na listę
+                for k in a.pytania:
+                    a.uwagi.append(f"{a.osoby[k].nazwa}: przyjęto, że to ta sama osoba co w rejestrze "
+                                   "(nie potwierdza tego PESEL ani data urodzenia) – sprawdź.")
+            else:
+                self._zapytaj_o_imiennikow(a)
+                if not self._otwarty():
+                    return None
+                if self.tryb == "anon" or self.sprawdzaj.get() or a.uwagi or p["status"] == "wyciek":
+                    decyzja, wynik = self._sprawdz_w_oknie(a, nr, len(pliki))
+            if decyzja is None:
+                try:
+                    self.szczegol_partii.config(text="Zapisuję i sprawdzam…")
+                    wynik = self._zatwierdz(a, False, hurtem)
+                except Exception as e:
+                    wynik = ("blad", None, [str(e)])
+                if not hurtem and wynik[0] != "gotowy":     # odmowę da się od razu poprawić
+                    decyzja, wynik = self._sprawdz_w_oknie(a, nr, len(pliki), (wynik[0], wynik[2]))
+            if not self._otwarty():
+                return None
+            if wynik:
+                st, wzgl, lista = wynik
+                if st == "gotowy":
+                    gotowe += 1
+                    z_uwagami += bool(a.uwagi)
+                    if hurtem:
+                        self._uwagi_partii(fid, a.uwagi)
+                    self.log(f"   ✔ {'do przejrzenia' if hurtem else 'wersja dla AI'}: {wzgl}", "ok")
+                elif st == "pominiety":
+                    pominiete += 1
+                    self.log("   pominięto (bez wersji dla AI)")
+                else:
+                    problemy += 1
+                    self.log(f"   ⚠ NIE zapisano wersji dla AI. {POWODY_ODMOWY.get(st, 'Błąd przy zapisie: ')}"
+                             f"{', '.join(lista)}. Na liście „Do przejrzenia” kliknij „Sprawdź i popraw”.", "blad")
+            if decyzja == "przerwij":
+                self.log("Import przerwany przez użytkownika. Pozostałe pliki – przy następnym imporcie.", "blad")
+                break
+        return gotowe, pominiete, problemy, juz, z_uwagami, zostalo, partia
+
     def _uwagi_partii(self, fid, uwagi):
         self.s.dane["pliki"][fid]["uwagi_partii"] = uwagi
         self.s.zapisz()
-
-    def _start_partii(self, ile):
-        """Małe okno postępu; na czas partii reszta programu nie przyjmuje kliknięć."""
-        self.partia_trwa, self.stop_partii = True, False
-        self.config(menu=tk.Menu(self))
-        o = self.okno_partii = tk.Toplevel(self)
-        o.title("Pracuję bez okien…")
-        o.resizable(False, False)
-        self.opis_partii = tk.Label(o, font=FONT_B, width=60, anchor="w")
-        self.opis_partii.pack(padx=16, pady=(14, 6))
-        self.postep = ttk.Progressbar(o, maximum=max(ile, 1), length=460)
-        self.postep.pack(padx=16)
-        tk.Button(o, text="Zatrzymaj po tym pliku", command=self._zatrzymaj_partie).pack(pady=12)
-        o.protocol("WM_DELETE_WINDOW", self._zatrzymaj_partie)
-        o.transient(self)
-        try:
-            o.grab_set()
-        except tk.TclError:
-            pass
-
-    def _postep_partii(self, nr, razem, nazwa):
-        self.opis_partii.config(text=f"Plik {nr} z {razem}: {nazwa[:48]}")
-        self.postep.config(value=nr - 1)
-        self.update()
-
-    def _zatrzymaj_partie(self):
-        self.stop_partii = True
-        self.opis_partii.config(text="Kończę bieżący plik i zatrzymuję…")
-
-    def _koniec_partii(self):
-        self.partia_trwa = False
-        self.okno_partii.destroy()
-        self._menu()
 
     def otworz_przeglad(self, naglowek=None):
         if self.partia_trwa:
@@ -1095,22 +1306,28 @@ class Aplikacja(tk.Tk):
 
     def popraw(self, fid):
         """Okno sprawdzania dla jednego dokumentu; zapis stąd = dokument przejrzany."""
-        p = self.s.dane["pliki"][fid]
-        try:
-            a = self.s.analizuj(fid)
-        except Exception as e:
-            self.log(f"BŁĄD analizy {p['nazwa']}: {e}", "blad")
+        if self.partia_trwa:
             return
-        self._zapytaj_o_imiennikow(a)
-        o = OknoSprawdzania(self, self.s, a, 1, 1)
-        if o.decyzja in ("zapisz", "pomin"):
-            try:
-                st, wzgl, wyc = self._zatwierdz(a, o.decyzja == "pomin")
-            except Exception as e:
-                self.log(f"BŁĄD przy zapisie wersji dla AI ({p['nazwa']}): {e}", "blad")
+        nazwa = self.s.dane["pliki"][fid]["nazwa"]
+        self._start_pracy("Wykrywam dane osobowe…")
+        wynik = None
+        try:
+            a = self._w_tle(self.s.analizuj, fid)
+            if self.stop.is_set():
                 return
-            self.log(f"{p['nazwa']}: {st.replace('_', ' ')} {wzgl or ''} {', '.join(wyc)}",
-                     "ok" if st in ("gotowy", "pominiety") else "blad")
+            self._zapytaj_o_imiennikow(a)
+            if self._otwarty():
+                _decyzja, wynik = self._sprawdz_w_oknie(a, 1, 1)
+        except Exception as e:
+            self.log(f"BŁĄD analizy {nazwa}: {e}", "blad")
+        finally:
+            self._koniec_pracy()
+        if wynik and self._otwarty():
+            st, wzgl, lista = wynik
+            if st in ("gotowy", "pominiety"):
+                self.log(f"{nazwa}: {'zapisano ' + wzgl if wzgl else 'pominięto (bez wersji dla AI)'}", "ok")
+            else:
+                self.log(f"{nazwa}: NIE zapisano. {POWODY_ODMOWY.get(st, 'Błąd przy zapisie: ')}{', '.join(lista)}", "blad")
             self.odswiez()
 
     def usun_oryginaly(self):
@@ -1140,25 +1357,35 @@ class Aplikacja(tk.Tk):
 
     # ---------------- przywracanie ----------------
     def przywroc(self):
+        if self.partia_trwa:
+            return
         pliki = self.s.pliki_od_ai()
         if not pliki:
             if messagebox.askyesno("Przywróć dane", "Folder „3_Od_AI” jest pusty.\n\nOtworzyć go, żeby zapisać tam "
                                                     "odpowiedź modelu?"):
                 os.startfile(self.s.kat_od_ai)
             return
-        for sc in pliki:
-            try:
-                r = self.s.przetworz_od_ai(sc)
-            except Exception as e:
-                self.log(f"BŁĄD przy {os.path.basename(sc)}: {e}", "blad")
-                continue
-            kto = self.s.nazwa_osoby(r["pacjent"]) if r["pacjent"] else "bez pacjenta"
-            cel = "sejf" if self.tryb == "sejf" else "4_Gotowe"
-            skad = f" (z: {r['oryginal']})" if r["oryginal"] else ""
-            self.log(f"✔ {r['nazwa']}{skad} → {cel} ({kto}), przywrócono danych: {r['zamian']}", "ok")
-            if r["nieznane"]:
-                self.log(f"   ⚠ nieznane znaczniki (model je wymyślił lub zmienił): {', '.join(r['nieznane'])}",
-                         "blad")
+        self._start_pracy("Przywracam dane…", len(pliki))
+        try:
+            for nr, sc in enumerate(pliki, 1):
+                if self.stop.is_set():
+                    self.log(f"Zatrzymano – w „3_Od_AI” zostało plików: {len(pliki) - nr + 1}.")
+                    break
+                self._postep_partii(nr, len(pliki), os.path.basename(sc))
+                try:
+                    r = self._w_tle(self.s.przetworz_od_ai, sc)
+                except Exception as e:
+                    self.log(f"BŁĄD przy {os.path.basename(sc)}: {e}", "blad")
+                    continue
+                kto = self.s.nazwa_osoby(r["pacjent"]) if r["pacjent"] else "bez pacjenta"
+                cel = "sejf" if self.tryb == "sejf" else "4_Gotowe"
+                skad = f" (z: {r['oryginal']})" if r["oryginal"] else ""
+                self.log(f"✔ {r['nazwa']}{skad} → {cel} ({kto}), przywrócono danych: {r['zamian']}", "ok")
+                if r["nieznane"]:
+                    self.log(f"   ⚠ nieznane znaczniki (model je wymyślił lub zmienił): {', '.join(r['nieznane'])}",
+                             "blad")
+        finally:
+            self._koniec_pracy()
         self.odswiez()
         if self.tryb == "sejf":
             self.log("Gotowe dokumenty są po lewej (📝 GOTOWY). Prawy przycisk → „Zapisz kopię jako…”.")
@@ -1183,6 +1410,8 @@ class Aplikacja(tk.Tk):
         m.tk_popup(e.x_root, e.y_root)
 
     def akcja_lewa(self, co):
+        if self.partia_trwa:
+            return
         iid = self.drz_l.focus()
         if not iid or not iid.startswith("f"):
             return
@@ -1340,7 +1569,7 @@ class Aplikacja(tk.Tk):
         self.ostatnia_aktywnosc = time.time()
 
     def _pilnuj_blokady(self):
-        if self.partia_trwa:            # praca bez klikania to nie bezczynność
+        if self.w_tle:                  # praca bez klikania to nie bezczynność
             self._aktywnosc()
         if self.tryb == "sejf" and self.s and self.s.rej.otwarty \
                 and time.time() - self.ostatnia_aktywnosc > BLOKADA_MIN * 60:
@@ -1348,6 +1577,8 @@ class Aplikacja(tk.Tk):
         self.after(30000, self._pilnuj_blokady)
 
     def zablokuj(self, cicho=False):
+        if self.w_tle:
+            return
         if self.s and self.s.rej.otwarty:
             pozostale = self.s.zablokuj()
             if pozostale and not cicho:
@@ -1358,7 +1589,7 @@ class Aplikacja(tk.Tk):
             self.ekran_odblokowania()
 
     def wyjscie(self):
-        if self.partia_trwa:            # najpierw dokończyć bieżący plik
+        if self.partia_trwa:            # najpierw bezpiecznie zatrzymać pracę
             self._zatrzymaj_partie()
             return
         if self.tryb in ("bez_sejfu", "anon"):
@@ -1380,8 +1611,11 @@ def main():
     except Exception:
         pass
     tymczasowe.sprzataj()  # foldery z jawnym tekstem po awarii
-    warstwy.rozgrzej()     # modele ładują się w tle, przed pierwszą analizą
-    Aplikacja().mainloop()
+    proces_modeli.rozgrzej()   # modele ładują się w tle, przed pierwszą analizą
+    try:
+        Aplikacja().mainloop()
+    finally:
+        proces_modeli.zamknij()
 
 
 if __name__ == "__main__":

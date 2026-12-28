@@ -12,6 +12,7 @@ import pypdfium2.raw as pdfium_c
 from docx import Document
 
 from . import odczyt_skanow
+from .praca import sprawdz_stop
 
 MIN_ZNAKOW = 40          # mniej tekstu na stronie z grafiką = strona do OCR
 MIN_PRZY_SKANIE = 200    # przy obrazie na pół strony tyle tekstu to najwyżej nagłówek lub pieczątka
@@ -123,6 +124,7 @@ def do_docx(dane: bytes, postep=lambda opis: None):
     ze_skanu, duze_obrazy = False, []
     try:
         for nr in range(len(pdf)):
+            sprawdz_stop()
             strona = pdf[nr]
             if pdfium_c.FPDFPage_Flatten(strona, pdfium_c.FLAT_NORMALDISPLAY) == pdfium_c.FLATTEN_SUCCESS:
                 strona.close()                  # pola formularzy i dopiski stają się zwykłą treścią strony

@@ -7,7 +7,7 @@ import datetime
 import re
 from dataclasses import dataclass, field
 
-from . import warstwy
+from . import proces_modeli
 from .odmiana import (rozpoznaj_imie, czy_imie, forma_podstawowa_nazwiska, przypadek_pojedynczego, tytul)
 
 DUZA = "A-ZĄĆĘŁŃÓŚŹŻ"
@@ -581,7 +581,7 @@ def _z_modeli(tekst):
     """Trafienia modeli: rozbite po wierszach, przycięte, nakładające się tego samego rodzaju scalone.
     Zwraca {rodzaj: [[start, koniec, głosy]]}."""
     po_rodzaju = {}
-    for s, e, rodzaj in warstwy.spany(tekst):
+    for s, e, rodzaj in proces_modeli.spany(tekst):
         for m in re.finditer(r"[^\n\r\t]+", tekst[s:e]):
             a, b = _przytnij(tekst, s + m.start(), s + m.end())
             slowa = [w.lower() for w in WYRAZ.findall(tekst[a:b])]

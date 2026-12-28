@@ -19,6 +19,10 @@ i komentarze są usuwane, tak samo adresy linków i opisy obrazów. Zapomniane h
 
 **Cała partia jednym kliknięciem (od 0.7).** Przycisk „⚡ … wszystko jednym kliknięciem” przerabia wszystkie pliki z folderu bez okna sprawdzania. Wyniki nie trafiają do `2_Dla_AI`, tylko do `2_Do_przejrzenia (nieprzejrzane)`. Po partii program pokazuje listę: co gotowe, co ma uwagi (skan, obrazy) i czego nie zapisał (kontrola szczelności, obrazy, błąd). Przeczytane pliki przenosi do `2_Dla_AI` przycisk „Przejrzane”. **Nieprzejrzany plik może zawierać dane, których program nie wykrył.**
 
+**Gdy zapis się nie uda (od 0.8)**, okno sprawdzania zostaje otwarte z Twoimi poprawkami i pokazuje, co przeszkodziło: „Ukryj to i zapisz” usuwa wskazane dane, „Usuń obrazy i zapisz” – obrazy. Dane świadomie odznaczone nie blokują zapisu; program wymienia je i pyta raz.
+
+**Praca w tle (od 0.8).** Odczyt, OCR, wykrywanie, zapis i przywracanie nie zawieszają okna. „Zatrzymaj” przerywa odczyt skanu od razu, a w pozostałych krokach kończy bieżący plik.
+
 Pliki dla AI mają neutralne nazwy (`dokument_001`), a powiązanie z oryginałem zostaje w programie.
 
 **Grafiki** (logo, zdjęcia, pieczątki, znaki wodne) program domyślnie usuwa z wersji dla AI – także z nagłówków i stopek; tekst z pól tekstowych zostaje. Nie wracają w gotowym dokumencie po przywróceniu danych. Opcję można wyłączyć (z sejfem: „Ustawienia”; w pozostałych trybach: pole na ekranie głównym).
@@ -71,7 +75,8 @@ Czego jeszcze nie rozróżnia:
 - pliki przygotowane wersją 0.4 mają stare znaczniki: przywracanie działa, ale nowe relacje pojawią się po ponownym przygotowaniu.
 
 ## Wymagania
-- Windows 10/11 x64, ok. 2 GB na dysku i ok. 2,3 GB wolnej pamięci RAM.
+- Windows 10/11 x64, ok. 2 GB na dysku i ok. 2,3 GB wolnej pamięci RAM podczas pracy. Po 5 minutach bez pracy modele
+  są zamykane i program oddaje prawie całą tę pamięć (od 0.8); przy następnym dokumencie wczytują się same w kilka sekund.
 - Karta NVIDIA od GTX 16 / RTX 20 ze sterownikiem 580 lub nowszym przyspiesza wykrywanie. Bez niej program sam liczy na procesorze.
   Model ładuje się na kartę w tle od razu po otwarciu programu (ok. 0,7 GB pamięci karty).
 
@@ -93,9 +98,11 @@ Gdy modele się nie wczytają, program przerywa analizę, zamiast po cichu zejś
 |---|---|
 | `start.pyw` | start programu i samokontrola `--sprawdz-modele` |
 | `anonimizator/warstwy.py` | modele, wybór karty lub procesora |
+| `anonimizator/proces_modeli.py` | modele w osobnym procesie, zamykanym po bezczynności |
 | `anonimizator/silnik.py`, `krypto.py` | rejestr osób, zamiana i przywracanie, kontrola szczelności, szyfrowanie |
 | `anonimizator/dokumenty.py`, `ods.py`, `konwersja.py` | formaty plików |
-| `anonimizator/gui.py`, `tryby.py`, `reset.py` | okna, tryby pracy, reset hasła |
+| `anonimizator/gui.py`, `praca.py`, `tryby.py`, `reset.py` | okna, praca w tle, tryby pracy, reset hasła |
+| `anonimizator/bez_okna.py`, `api.py`, `klient.py`, `kontrakt.py` | praca bez okna: wpięcie w inny program albo API HTTP na tym komputerze (opis na początku `kontrakt.py` i `api.py`) |
 | `testy/` | testy na fikcyjnych danych; pełna seria: `py -3.12 testy\wszystkie.py` |
 | `porownanie/` | środowisko, fikcyjne korpusy i pomiary skuteczności |
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gotowy dist\\Anonimizator: modele, przejście na procesor bez karty, gotowość karty po samym otwarciu okna."""
+"""Gotowy dist\\Anonimizator: modele, przejście na procesor bez karty, gotowość karty po samym otwarciu okna, API."""
 import ctypes
 import os
 import shutil
@@ -8,14 +8,66 @@ import sys
 import tempfile
 import time
 
-EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dist", "Anonimizator", "Anonimizator.exe")
+BAZA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXE = os.path.join(BAZA, "dist", "Anonimizator", "Anonimizator.exe")
+sys.path.insert(0, BAZA)
+
+from anonimizator import klient  # noqa: E402  (sama biblioteka standardowa, jak u gospodarza)
+from anonimizator.kontrakt import PSEUDONIMIZACJA  # noqa: E402
+
+
+def _powershell(ps):
+    return subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True).stdout.split()
+
+
+def proces_modeli(pid):
+    """Modele liczy osobny proces, potomek okna."""
+    return next(iter(_powershell(f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' | "
+                                 "Where-Object CommandLine -like '*--modele*').ProcessId")), "0")
 
 
 def pamiec_karty_mb(pid):
     ps = ("(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory | "
-          f"Where-Object Name -like 'pid_{pid}_*' | Measure-Object DedicatedUsage -Sum).Sum")
-    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
-    return int(r.stdout.strip() or 0) // 2 ** 20
+          f"Where-Object Name -like 'pid_{proces_modeli(pid)}_*' | Measure-Object DedicatedUsage -Sum).Sum")
+    return int((_powershell(ps) or [0])[0]) // 2 ** 20
+
+
+def potomkowie(pid):
+    """PID-y wszystkich procesów potomnych, także wnuków."""
+    pary = [tuple(x.split(":")) for x in _powershell("Get-CimInstance Win32_Process | ForEach-Object "
+                                                     "{ '{0}:{1}' -f $_.ProcessId, $_.ParentProcessId }")]
+    drzewo, nowe = set(), {str(pid)}
+    while nowe:
+        nowe = {d for d, r in pary if r in nowe} - drzewo
+        drzewo |= nowe
+    return drzewo
+
+
+def zyja(pidy):
+    return pidy & set(_powershell("(Get-Process).Id"))
+
+
+def api(env, sprawdz):
+    """Zbudowany program jako usługa, tak jak woła go gospodarz Bielika."""
+    a, pidy = klient.Anonimizator([EXE], srodowisko=env), set()
+    try:
+        s = a.stan()
+        sprawdz("API: stan", s["wersja"] and s["zestawy"] == 0, s)
+        w = a.zamien([("notatka.txt", "Pacjent: Jan Kowalski, tel. 600 100 200.".encode())], PSEUDONIMIZACJA, wlasciciel="t")
+        t = (w.pliki[0].dane or b"").decode("utf-8")
+        sprawdz("API: pseudonimizacja", "[PACJENT_" in t and "Kowalski" not in t and "600 100 200" not in t,
+                t or w.pliki[0].powod)
+        w2 = a.przywroc([("odpowiedz.md", t.encode())], w.zestaw, "t")
+        sprawdz("API: powrót", "Jan Kowalski" in (w2.pliki[0].dane or b"").decode("utf-8"), w2.pliki[0].powod)
+        pid = a._proces.pid
+        sprawdz("API: modele w osobnym procesie", proces_modeli(pid) != "0", potomkowie(pid))
+        pidy = {str(pid)} | potomkowie(pid)
+    finally:
+        a.zamknij()
+    koniec = time.monotonic() + 15
+    while zyja(pidy) and time.monotonic() < koniec:
+        time.sleep(0.5)
+    sprawdz("API: po zamknięciu nie zostaje żaden proces", pidy and not zyja(pidy), zyja(pidy))
 
 
 def main():
@@ -55,9 +107,12 @@ def main():
             if jest_karta:
                 sprawdz("samo otwarcie okna ładuje model na kartę", mb >= 500, f"{mb} MB")
             sprawdz("okno działa", p.poll() is None)
+            okno_mb = int((_powershell(f"(Get-Process -Id {p.pid}).PrivateMemorySize64") or [0])[0]) // 2 ** 20
+            sprawdz("okno bez modeli: poniżej 150 MB", 0 < okno_mb < 150, f"{okno_mb} MB")
         finally:
             p.kill()
             p.wait()
+        api(env, sprawdz)
     finally:
         shutil.rmtree(kat, ignore_errors=True)
     print(f"\nWYNIK: {sum(wyniki)}/{len(wyniki)} PASS")

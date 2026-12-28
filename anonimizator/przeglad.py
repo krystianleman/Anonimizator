@@ -207,7 +207,7 @@ class OknoPrzegladu(tk.Toplevel):
                                 "albo zanonimizować plik źródłowy jeszcze raz.", parent=self)
             return
         self.app.popraw(w["fid"])
-        if self.winfo_exists():
+        if self.winfo_exists() and self.app.s.rej.otwarty:
             self.odswiez()
 
     def zaznacz_wszystkie(self):
@@ -218,6 +218,8 @@ class OknoPrzegladu(tk.Toplevel):
         self._otworz(kat if os.path.isdir(kat) else self.app.s.kat_ai)
 
     def przejrzane(self):
+        if self.app.partia_trwa:
+            return
         do_przeniesienia = [w["wzgl"] for w in self.wybrane() if w["wzgl"]]
         if not do_przeniesienia:
             messagebox.showinfo("Do przejrzenia", "Zaznacz pliki, które mają wynik i zostały przeczytane.",

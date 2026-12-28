@@ -84,9 +84,9 @@ def testy_okien(baza):
     prawdziwe_okno = gui.OknoSprawdzania
 
     class OknoZapisz:
-        def __init__(self, rodzic, silnik, a, nr, razem):
+        def __init__(self, rodzic, silnik, a, nr, razem, zapis, odmowa=None):
             okna.append(a.nazwa)
-            self.decyzja = "zapisz"
+            self.decyzja, self.wynik = "zapisz", zapis(False, False)
 
     gui.OknoHasla, gui.OknoSprawdzania = Haslo, OknoZapisz
 
